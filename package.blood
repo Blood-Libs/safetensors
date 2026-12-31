@@ -1,0 +1,9 @@
+/// Pure Blood zero-copy codec and strict security validator for HuggingFace SafeTensors.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "safetensors"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,361 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` round-trip property tests,
+/// and zero-trap fuzzing over arbitrary and mutated SafeTensors buffers.
+namespace safetensors
+
+priv fn p_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_walk(blob: [u8]) -> u64 fails { SafeTensorError } {
+    let it: HeaderTensorIter = HeaderTensorIter.new(blob)?
+    let acc: u64 = 0u64
+    loop {
+        match it.next()? {
+            .Some(t) => {
+                acc = acc + t.dtype.bitsize() + t.rank + t.data.len() + t.name_raw.len()
+                let di: u64 = 0u64
+                while di < t.rank {
+                    acc = acc + t.shape_buf[di]
+                    di += 1u64
+                }
+                let bi: u64 = 0u64
+                while bi < t.data.len() {
+                    acc = acc + t.data[bi].to_u64()
+                    bi += 1u64
+                }
+                if t.dtype == .F32 && t.data.len() >= 4u64 {
+                    acc = acc + read_f32_le(t.data, 0u64)?.to_bits().to_u64()
+                } else if t.dtype == .BF16 && t.data.len() >= 2u64 {
+                    acc = acc + read_bf16_to_f32(t.data, 0u64)?.to_bits().to_u64()
+                } else if t.dtype == .F16 && t.data.len() >= 2u64 {
+                    acc = acc + read_f16_to_f32(t.data, 0u64)?.to_bits().to_u64()
+                } else if t.dtype == .I32 && t.data.len() >= 4u64 {
+                    acc = acc + read_i32_le(t.data, 0u64)?.to_u64()
+                }
+            },
+            .None => break,
+        }
+    }
+    if !it.is_contiguous_and_complete() {
+        fail .MetadataIncompleteBuffer { expected_data_len: 0u64, actual_data_len: blob.len() }
+    }
+    acc + it.tensor_count() + it.metadata_count()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_fast(blob: [u8]) -> ScanSummary fails { SafeTensorError } {
+    validate_and_scan(blob)?
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_indexed_lookup(st: SafeTensors) -> u64 fails { SafeTensorError } {
+    let t0: TensorView = st.tensor("a_f32")?
+    let t1: TensorView = st.tensor("b_bf16")?
+    let t2: TensorView = st.tensor("c_f16")?
+    let t3: TensorView = st.tensor("d_i32")?
+    read_f32_le(t0.data, 0u64)?.to_bits().to_u64()
+        + read_bf16_to_f32(t1.data, 0u64)?.to_bits().to_u64()
+        + read_f16_to_f32(t2.data, 0u64)?.to_bits().to_u64()
+        + read_i32_le(t3.data, 0u64)?.to_u64()
+}
+
+test "budget_zero_alloc_streaming_scan_and_indexed_lookup" {
+    // Build a canonical shard where all tensors have same dtype rank or strictly ascending names
+    // so validate_and_scan takes the 0-alloc fast path too.
+    let f32_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    f32_b.push_u32_le((1.25f32).to_bits())
+    f32_b.push_u32_le((-2.5f32).to_bits())
+
+    let bf16_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bf16_b.push_u16_le(0x3F80u16)
+    bf16_b.push_u16_le(0xC000u16)
+
+    let f16_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    f16_b.push_u16_le(0x3C00u16)
+    f16_b.push_u16_le(0xC000u16)
+
+    let i32_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    i32_b.push_u32_le(42u32)
+
+    let inputs: Vec<TensorInput> = [
+        TensorInput.new("a_f32", .F32, [2u64], f32_b.into_vec())?,
+        TensorInput.new("b_bf16", .BF16, [2u64], bf16_b.into_vec())?,
+        TensorInput.new("c_f16", .F16, [2u64], f16_b.into_vec())?,
+        TensorInput.new("d_i32", .I32, [1u64], i32_b.into_vec())?,
+    ]
+    let meta: Vec<MetadataPair> = [
+        MetadataPair.new("architecture", "transformer"),
+        MetadataPair.new("format", "pt"),
+    ]
+    let blob: Vec<u8> = serialize(inputs.view_of(), meta.view_of())?
+
+    // 1. Streaming zero-alloc walk across mixed dtypes
+    let score: u64 = zero_alloc_stream_walk(blob.view_of())?
+    assert score > 0u64
+
+    // 2. Zero-alloc lookup on indexed SafeTensors
+    let st: SafeTensors = deserialize(blob.view_of())?
+    let lscore: u64 = zero_alloc_indexed_lookup(st)?
+    assert lscore > 0u64
+
+    // 3. Canonical ascending-name + contiguous-offset shard proves validate_and_scan 0-alloc fast path
+    let canon: Vec<TensorInput> = [
+        TensorInput.new("layer.0.bias", .F32, [2u64], [0u8, 0u8, 128u8, 63u8, 0u8, 0u8, 0u8, 64u8])?,
+        TensorInput.new("layer.0.weight", .F32, [2u64], [0u8, 0u8, 64u8, 64u8, 0u8, 0u8, 128u8, 64u8])?,
+        TensorInput.new("layer.1.weight", .F32, [1u64], [0u8, 0u8, 160u8, 64u8])?,
+    ]
+    let canon_blob: Vec<u8> = serialize(canon.view_of(), meta.view_of())?
+    let sum: ScanSummary = zero_alloc_validate_fast(canon_blob.view_of())?
+    assert sum.zero_alloc_fast_path
+    assert sum.tensor_count == 3u64
+    assert sum.metadata_count == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests & Adversarial Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn pick_dtype(mut t: std.Tape) -> Dtype {
+    let all: [Dtype; 22] = [
+        .Bool, .F4, .F6E2M3, .F6E3M2,
+        .U8, .I8, .F8E5M2, .F8E4M3, .F8E8M0, .F8E4M3Fnuz, .F8E5M2Fnuz,
+        .I16, .U16, .F16, .BF16,
+        .I32, .U32, .F32,
+        .C64, .F64, .I64, .U64,
+    ]
+    all[t.pick(22u64)]
+}
+
+priv fn draw_bytes(mut t: std.Tape, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_serialize_deserialize_roundtrip_all_dtypes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let count: u64 = t.pick(10u64)
+        let inputs: Vec<TensorInput> = Vec.with_capacity<TensorInput>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let dt: Dtype = pick_dtype(mut t)
+            let rank: u64 = t.pick(4u64)
+            let shp: Vec<u64> = Vec.with_capacity<u64>(rank)
+            let d_idx: u64 = 0u64
+            while d_idx < rank {
+                let dim: u64 = if dt == .F4 && d_idx + 1u64 == rank {
+                    // Ensure even element count for F4 byte alignment
+                    (1u64 + t.pick(4u64)) * 2u64
+                } else if (dt == .F6E2M3 || dt == .F6E3M2) && d_idx + 1u64 == rank {
+                    // Ensure multiple-of-4 element count for 6-bit byte alignment
+                    (1u64 + t.pick(3u64)) * 4u64
+                } else {
+                    t.pick(5u64)
+                }
+                shp.push(dim)
+                d_idx += 1u64
+            }
+            // Sub-byte scalar [] is always misaligned, give it a valid aligned dim instead
+            if rank == 0u64 && dt.is_sub_byte() {
+                shp.push(4u64)
+            }
+            let nbytes: u64 = dt.shape_byte_size(shp.view_of(), i)?
+            let payload: Vec<u8> = draw_bytes(mut t, nbytes)
+
+            let nm: std.bytes.Bytes = std.bytes.Bytes.new()
+            nm.push_bytes("blk.")
+            nm.push_u64(i)
+            if t.pick(4u64) == 0u64 {
+                nm.push_bytes(".\"q\"\\k")
+            }
+            let name_str: str = nm.into_str()?
+            inputs.push(TensorInput.new(name_str, dt, move shp, move payload)?)
+            i += 1u64
+        }
+
+        let meta_n: u64 = t.pick(4u64)
+        let meta: Vec<MetadataPair> = Vec.with_capacity<MetadataPair>(meta_n)
+        let mi: u64 = 0u64
+        while mi < meta_n {
+            let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+            kb.push_bytes("m")
+            kb.push_u64(mi)
+            let kstr: str = kb.into_str()?
+            let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+            vb.push_bytes("val_")
+            vb.push_u64(t.pick(1000u64))
+            if t.pick(3u64) == 0u64 {
+                vb.push_bytes("\n\t\"\\")
+            }
+            let vstr: str = vb.into_str()?
+            meta.push(MetadataPair { key: move kstr, value: move vstr })
+            mi += 1u64
+        }
+
+        let blob: Vec<u8> = serialize(inputs.view_of(), meta.view_of())?
+        let st: SafeTensors = deserialize(blob.view_of())?
+        // Header length is always 8-byte aligned
+        assert (st.header_len() & 7u64) == 0u64
+        assert (st.data_offset() & 7u64) == 0u64
+        assert st.len() == count
+        assert st.metadata_len() == meta_n
+
+        let sum: ScanSummary = validate_and_scan(blob.view_of())?
+        assert sum.tensor_count == count
+        assert sum.metadata_count == meta_n
+
+        let ci: u64 = 0u64
+        while ci < count {
+            let tv: TensorView = st.tensor(inputs[ci].name)?
+            assert tv.dtype == inputs[ci].dtype
+            assert tv.shape.len() == inputs[ci].shape.len()
+            let si: u64 = 0u64
+            while si < tv.shape.len() {
+                assert tv.shape[si] == inputs[ci].shape[si]
+                si += 1u64
+            }
+            assert p_eq(tv.data, inputs[ci].data.view_of())
+            ci += 1u64
+        }
+
+        // Re-serialize directly from zero-copy TensorViews and verify byte-identical output
+        let views: Vec<TensorViewInput> = Vec.with_capacity<TensorViewInput>(count)
+        let vi: u64 = 0u64
+        while vi < count {
+            views.push(TensorViewInput.from_view(st.tensor_at(vi)?))
+            vi += 1u64
+        }
+        let blob2: Vec<u8> = serialize_views(views.view_of(), meta.view_of())?
+        assert p_eq(blob.view_of(), blob2.view_of())
+    }
+}
+
+test "prop_fuzz_arbitrary_and_mutated_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // 1. Completely arbitrary byte sequences
+    for _ in 0u64..80u64 {
+        let len: u64 = t.pick(128u64)
+        let raw: Vec<u8> = draw_bytes(mut t, len)
+        let r1: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw.view_of())
+        let _ = r1.is_ok()
+        let r2: Result<Metadata, SafeTensorError> = try read_metadata(raw.view_of())
+        let _ = r2.is_ok()
+    }
+
+    // 2. Random mutations of a valid SafeTensors header + payload
+    let base: Vec<u8> = serialize(
+        [
+            TensorInput.new("w0", .F32, [2u64], [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?,
+            TensorInput.new("w1", .F4, [1u64, 4u64], [0xABu8, 0xCDu8])?,
+        ],
+        [MetadataPair.new("format", "pt")],
+    )?
+
+    for _ in 0u64..80u64 {
+        let mut_buf: Vec<u8> = Vec.with_capacity<u8>(base.len())
+        let i: u64 = 0u64
+        while i < base.len() {
+            mut_buf.push(base[i])
+            i += 1u64
+        }
+        let flips: u64 = 1u64 + t.pick(4u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let idx: u64 = t.pick(mut_buf.len())
+            mut_buf[idx] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let cut: u64 = t.pick(mut_buf.len() + 1u64)
+        let slice: [u8] = mut_buf.view_of()[0u64..cut]
+        let r1: Result<ScanSummary, SafeTensorError> = try validate_and_scan(slice)
+        let _ = r1.is_ok()
+        let r2: Result<Metadata, SafeTensorError> = try read_metadata(slice)
+        let _ = r2.is_ok()
+    }
+}
+
+test "prop_f16_and_bf16_roundtrip_arbitrary_patterns" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..200u64 {
+        let raw16: u16 = t.pick(65536u64).to_u16()
+        // F16 -> F32 -> F16 must be bit-exact for all non-NaN bit patterns
+        let f16_exp: u16 = (raw16 >> 10u16) & 0x1Fu16
+        let f16_frac: u16 = raw16 & 0x03FFu16
+        let widened: f32 = f16_bits_to_f32(raw16)
+        let back: u16 = f32_to_f16_bits(widened)
+        if f16_exp == 31u16 && f16_frac != 0u16 {
+            // NaN stays NaN
+            assert ((back >> 10u16) & 0x1Fu16) == 31u16 && (back & 0x03FFu16) != 0u16
+        } else {
+            assert back == raw16
+        }
+
+        // BF16 -> F32 -> BF16 must be bit-exact for all non-NaN bit patterns
+        let bf_exp: u16 = (raw16 >> 7u16) & 0xFFu16
+        let bf_frac: u16 = raw16 & 0x7Fu16
+        let bf_wide: f32 = bf16_bits_to_f32(raw16)
+        let bf_back: u16 = f32_to_bf16_bits(bf_wide)
+        if bf_exp == 255u16 && bf_frac != 0u16 {
+            assert ((bf_back >> 7u16) & 0xFFu16) == 255u16 && (bf_back & 0x7Fu16) != 0u16
+        } else {
+            assert bf_back == raw16
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_empty_and_meta_scan(empty_blob: [u8], meta_blob: [u8]) -> u64 fails { SafeTensorError } {
+    let s1: ScanSummary = validate_and_scan(empty_blob)?
+    let s2: ScanSummary = validate_and_scan(meta_blob)?
+    s1.header_len + s2.header_len + s2.metadata_count
+}
+
+test "budget_zero_alloc_empty_and_metadata_only" {
+    let b1: Vec<u8> = serialize([], [])?
+    let b2: Vec<u8> = serialize([], [MetadataPair.new("a", "1"), MetadataPair.new("b", "2")])?
+    let total: u64 = zero_alloc_empty_and_meta_scan(b1.view_of(), b2.view_of())?
+    assert total > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_numeric_suite(f32_s: [u8], f64_s: [u8], f16_s: [u8], bf16_s: [u8], i64_s: [u8]) -> u64 fails { SafeTensorError } {
+    let a: u64 = read_f32_le(f32_s, 0u64)?.to_bits().to_u64()
+    let b: u64 = read_f64_le(f64_s, 0u64)?.to_bits()
+    let c: u64 = read_f16_to_f32(f16_s, 0u64)?.to_bits().to_u64()
+    let d: u64 = read_bf16_to_f32(bf16_s, 0u64)?.to_bits().to_u64()
+    let e: u64 = read_i64_le(i64_s, 0u64)?.to_u64()
+    a + b + c + d + e
+}
+
+test "budget_zero_alloc_numeric_readers" {
+    let f32_b: [u8; 4] = [0u8, 0u8, 128u8, 63u8]
+    let f64_b: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xF0u8, 0x3Fu8]
+    let f16_b: [u8; 2] = [0x00u8, 0x3Cu8]
+    let bf16_b: [u8; 2] = [0x80u8, 0x3Fu8]
+    let i64_b: [u8; 8] = [42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let res: u64 = zero_alloc_numeric_suite(f32_b, f64_b, f16_b, bf16_b, i64_b)?
+    assert res != 0u64
+}

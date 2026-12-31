@@ -1,0 +1,2071 @@
+/// Dedicated single-pass SafeTensors JSON header parser, strict security validator,
+/// zero-copy `SafeTensors` / `TensorView`, and zero-allocation streaming `HeaderTensorIter`.
+namespace safetensors
+
+/// Maximum tensor rank supported by the zero-allocation stack `HeaderTensorIter`.
+/// Full indexed `deserialize` / `read_metadata` supports arbitrary tensor rank.
+pub const MAX_INLINE_RANK: u64 = 16u64
+
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+
+/// Options controlling SafeTensors header parsing.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// When `false` (default strict mode), `header_bytes[0]` must be `'{'` (`0x7B`).
+    /// When `true` (`safetensors 0.8.0` compatibility), leading RFC 8259 whitespace
+    /// (`' '`, `'\t'`, `'\n'`, `'\r'`) before `'{'` is tolerated.
+    pub allow_leading_whitespace: bool
+}
+
+/// Default strict parsing options (`header_bytes[0] == '{'`).
+@inline(always)
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions { allow_leading_whitespace: false }
+}
+
+/// Compatibility options matching `huggingface/safetensors 0.8.0` leading-whitespace tolerance.
+@inline(always)
+pub fn ParseOptions.v08_compat() -> ParseOptions {
+    ParseOptions { allow_leading_whitespace: true }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Byte / Hash / Sort Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a_bytes(b: [u8]) -> u64 {
+    let h: u64 = FNV_OFFSET_BASIS
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_u32()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_u32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_u32()
+    }
+    0xFFFF_FFFFu32
+}
+
+@inline(always)
+priv fn parse_hex4(h: [u8], at: u64) -> u32 fails { SafeTensorError } {
+    let d0: u32 = hex_val(h[at])
+    let d1: u32 = hex_val(h[at + 1u64])
+    let d2: u32 = hex_val(h[at + 2u64])
+    let d3: u32 = hex_val(h[at + 3u64])
+    if (d0 | d1 | d2 | d3) > 15u32 {
+        fail .InvalidHeaderDeserialization { offset: at, code: .InvalidEscape }
+    }
+    (d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3
+}
+
+@inline(always)
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+@inline(always)
+priv fn write_utf8_cp_slice(mut dst: [u8], pos: u64, cp: u32) -> u64 {
+    let cap: u64 = dst.len()
+    if cp <= 0x7Fu32 {
+        if pos >= cap {
+            return std.u64.MAX
+        }
+        dst[pos] = cp.to_u8()
+        pos + 1u64
+    } else if cp <= 0x7FFu32 {
+        if cap - pos < 2u64 {
+            return std.u64.MAX
+        }
+        dst[pos] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 2u64
+    } else if cp <= 0xFFFFu32 {
+        if cap - pos < 3u64 {
+            return std.u64.MAX
+        }
+        dst[pos] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[pos + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 3u64
+    } else {
+        if cap - pos < 4u64 {
+            return std.u64.MAX
+        }
+        dst[pos] = (0xF0u32 | (cp >> 18u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        dst[pos + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[pos + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 4u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Pass RFC 8259 JSON Scanner (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct RawJsonStr {
+    start: u64
+    end: u64
+    has_escape: bool
+}
+
+@derive(Copy)
+priv struct JsonScanner {
+    h: [u8]
+    pos: u64
+}
+
+@inline(always)
+priv fn JsonScanner.new(h: [u8], pos: u64) -> JsonScanner {
+    JsonScanner { h, pos }
+}
+
+@inline(always)
+priv fn JsonScanner.skip_ws(mut s: JsonScanner) {
+    let n: u64 = s.h.len()
+    let p: u64 = s.pos
+    while p < n && is_json_ws(s.h[p]) {
+        p += 1u64
+    }
+    s.pos = p
+}
+
+@inline(always)
+priv fn JsonScanner.expect_byte(mut s: JsonScanner, expected: u8) fails { SafeTensorError } {
+    if s.pos >= s.h.len() || s.h[s.pos] != expected {
+        fail .InvalidHeaderDeserialization { offset: s.pos, code: .InvalidSyntax }
+    }
+    s.pos += 1u64
+}
+
+/// Scan a JSON string starting at `s.pos` (`"`), strictly validating RFC 8259 escapes,
+/// unescaped control bytes `< 0x20`, and UTF-16 surrogate pairs with zero heap allocations.
+@inline
+priv fn JsonScanner.scan_string(mut s: JsonScanner) -> RawJsonStr fails { SafeTensorError } {
+    let n: u64 = s.h.len()
+    if s.pos >= n || s.h[s.pos] != 34u8 {
+        fail .InvalidHeaderDeserialization { offset: s.pos, code: .InvalidSyntax }
+    }
+    let start: u64 = s.pos + 1u64
+    let p: u64 = start
+    let has_escape: bool = false
+    while p < n {
+        let b: u8 = s.h[p]
+        if b == 34u8 {
+            s.pos = p + 1u64
+            return RawJsonStr { start, end: p, has_escape }
+        }
+        if b == 92u8 {
+            has_escape = true
+            p += 1u64
+            if p >= n {
+                fail .InvalidHeaderDeserialization { offset: p, code: .InvalidEscape }
+            }
+            let esc: u8 = s.h[p]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8
+                || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8
+            {
+                p += 1u64
+            } else if esc == 117u8 {
+                if n - p < 5u64 {
+                    fail .InvalidHeaderDeserialization { offset: p, code: .InvalidEscape }
+                }
+                let u1: u32 = parse_hex4(s.h, p + 1u64)?
+                p += 5u64
+                if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    fail .InvalidHeaderDeserialization { offset: p - 5u64, code: .InvalidEscape }
+                }
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if n - p < 6u64 || s.h[p] != 92u8 || s.h[p + 1u64] != 117u8 {
+                        fail .InvalidHeaderDeserialization { offset: p, code: .InvalidEscape }
+                    }
+                    let u2: u32 = parse_hex4(s.h, p + 2u64)?
+                    if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                        fail .InvalidHeaderDeserialization { offset: p, code: .InvalidEscape }
+                    }
+                    p += 6u64
+                }
+            } else {
+                fail .InvalidHeaderDeserialization { offset: p, code: .InvalidEscape }
+            }
+        } else if b < 32u8 {
+            fail .InvalidHeaderDeserialization { offset: p, code: .InvalidEscape }
+        } else {
+            p += 1u64
+        }
+    }
+    fail .InvalidHeaderDeserialization { offset: n, code: .InvalidSyntax }
+}
+
+/// Decode a pre-validated `RawJsonStr` into `out` as UTF-8 bytes.
+@inline
+priv fn decode_json_string_into(h: [u8], raw: RawJsonStr, mut out: std.bytes.Bytes) fails { SafeTensorError } {
+    if !raw.has_escape {
+        out.push_bytes(h[raw.start..raw.end])
+        return ()
+    }
+    let p: u64 = raw.start
+    let end: u64 = raw.end
+    while p < end {
+        let b: u8 = h[p]
+        if b != 92u8 {
+            out.push_byte(b)
+            p += 1u64
+        } else {
+            p += 1u64
+            let esc: u8 = h[p]
+            if esc == 34u8 {
+                out.push_byte(34u8)
+                p += 1u64
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+                p += 1u64
+            } else if esc == 47u8 {
+                out.push_byte(47u8)
+                p += 1u64
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+                p += 1u64
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+                p += 1u64
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+                p += 1u64
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+                p += 1u64
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+                p += 1u64
+            } else {
+                // \uXXXX (already validated by scan_string)
+                let u1: u32 = parse_hex4(h, p + 1u64)?
+                p += 5u64
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    let u2: u32 = parse_hex4(h, p + 2u64)?
+                    p += 6u64
+                    let cp: u32 = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                    push_utf8_cp(mut out, cp)
+                } else {
+                    push_utf8_cp(mut out, u1)
+                }
+            }
+        }
+    }
+}
+
+/// Decode a pre-validated escaped `RawJsonStr` into a fixed stack buffer `dst`.
+/// Returns the decoded byte length, or `std.u64.MAX` if it does not fit.
+priv fn decode_short_escaped(h: [u8], raw: RawJsonStr, mut dst: [u8]) -> u64 fails { SafeTensorError } {
+    let cap: u64 = dst.len()
+    let out_pos: u64 = 0u64
+    let p: u64 = raw.start
+    let end: u64 = raw.end
+    while p < end {
+        let b: u8 = h[p]
+        if b != 92u8 {
+            if out_pos >= cap {
+                return std.u64.MAX
+            }
+            dst[out_pos] = b
+            out_pos += 1u64
+            p += 1u64
+        } else {
+            p += 1u64
+            let esc: u8 = h[p]
+            if esc == 117u8 {
+                let u1: u32 = parse_hex4(h, p + 1u64)?
+                p += 5u64
+                let cp: u32 = if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    let u2: u32 = parse_hex4(h, p + 2u64)?
+                    p += 6u64
+                    0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                } else {
+                    u1
+                }
+                let next_pos: u64 = write_utf8_cp_slice(mut dst, out_pos, cp)
+                if next_pos == std.u64.MAX {
+                    return std.u64.MAX
+                }
+                out_pos = next_pos
+            } else {
+                if out_pos >= cap {
+                    return std.u64.MAX
+                }
+                let ch: u8 = if esc == 34u8 {
+                    34u8
+                } else if esc == 92u8 {
+                    92u8
+                } else if esc == 47u8 {
+                    47u8
+                } else if esc == 98u8 {
+                    8u8
+                } else if esc == 102u8 {
+                    12u8
+                } else if esc == 110u8 {
+                    10u8
+                } else if esc == 114u8 {
+                    13u8
+                } else {
+                    9u8
+                }
+                dst[out_pos] = ch
+                out_pos += 1u64
+                p += 1u64
+            }
+        }
+    }
+    out_pos
+}
+
+/// Check if a pre-validated `RawJsonStr` decodes to the exact ASCII literal `lit` (zero-alloc).
+@inline
+priv fn raw_str_eq_lit(h: [u8], raw: RawJsonStr, lit: [u8]) -> bool fails { SafeTensorError } {
+    if !raw.has_escape {
+        return eq_bytes(h[raw.start..raw.end], lit)
+    }
+    let tmp: [u8; 32] = [0u8; 32]
+    let n: u64 = decode_short_escaped(h, raw, mut tmp)?
+    if n == std.u64.MAX {
+        return false
+    }
+    eq_bytes(tmp[0u64..n], lit)
+}
+
+/// Parse a `Dtype` from a pre-validated `RawJsonStr` without heap allocation.
+@inline
+priv fn parse_dtype_raw(h: [u8], raw: RawJsonStr) -> Dtype fails { SafeTensorError } {
+    if !raw.has_escape {
+        return parse_dtype_bytes(h[raw.start..raw.end], raw.start)?
+    }
+    let tmp: [u8; 32] = [0u8; 32]
+    let n: u64 = decode_short_escaped(h, raw, mut tmp)?
+    if n == std.u64.MAX {
+        fail .InvalidHeaderDeserialization { offset: raw.start, code: .UnknownDtype }
+    }
+    parse_dtype_bytes(tmp[0u64..n], raw.start)?
+}
+
+/// Parse a strict RFC 8259 non-negative integer fitting in `u64`.
+@inline
+priv fn JsonScanner.parse_u64(mut s: JsonScanner) -> u64 fails { SafeTensorError } {
+    let n: u64 = s.h.len()
+    let p: u64 = s.pos
+    if p >= n {
+        fail .InvalidHeaderDeserialization { offset: p, code: .InvalidNumber }
+    }
+    let first: u8 = s.h[p]
+    if first < 48u8 || first > 57u8 {
+        fail .InvalidHeaderDeserialization { offset: p, code: .InvalidNumber }
+    }
+    if first == 48u8 {
+        p += 1u64
+        if p < n {
+            let next_b: u8 = s.h[p]
+            if (next_b >= 48u8 && next_b <= 57u8) || next_b == 46u8 || next_b == 101u8 || next_b == 69u8 {
+                fail .InvalidHeaderDeserialization { offset: p, code: .InvalidNumber }
+            }
+        }
+        s.pos = p
+        return 0u64
+    }
+    let acc: u64 = (first - 48u8).to_u64()
+    p += 1u64
+    while p < n {
+        let ch: u8 = s.h[p]
+        if ch < 48u8 || ch > 57u8 {
+            if ch == 46u8 || ch == 101u8 || ch == 69u8 {
+                fail .InvalidHeaderDeserialization { offset: p, code: .InvalidNumber }
+            }
+            break
+        }
+        let digit: u64 = (ch - 48u8).to_u64()
+        if acc > 1_844_674_407_370_955_161u64 {
+            fail .InvalidHeaderDeserialization { offset: p, code: .InvalidNumber }
+        }
+        let mul: u64 = acc * 10u64
+        if digit > std.u64.MAX - mul {
+            fail .InvalidHeaderDeserialization { offset: p, code: .InvalidNumber }
+        }
+        acc = mul + digit
+        p += 1u64
+    }
+    s.pos = p
+    acc
+}
+
+/// Parse the 8-byte header frame, validate UTF-8 and opening `'{'`, and return
+/// `(header_len, first_byte_after_open_brace)`.
+@inline
+priv fn validate_frame_and_open(buffer: [u8], opts: ParseOptions) -> (u64, u64) fails { SafeTensorError } {
+    if buffer.len() < HEADER_LEN_BYTES {
+        fail .HeaderTooSmall { available: buffer.len() }
+    }
+    let header_len: u64 = std.bytes.load_u64_le(buffer, 0u64)
+    if header_len > MAX_HEADER_SIZE {
+        fail .HeaderTooLarge { header_len }
+    }
+    let avail: u64 = buffer.len() - HEADER_LEN_BYTES
+    if header_len == 0u64 || header_len > avail {
+        fail .InvalidHeaderLength { header_len, available: avail }
+    }
+    let header_bytes: [u8] = buffer[HEADER_LEN_BYTES..HEADER_LEN_BYTES + header_len]
+    std.bytes.validate_utf8(header_bytes) catch {
+        std.Malformed { at } => fail .InvalidHeader { offset: at },
+    }
+    let start_pos: u64 = 0u64
+    if opts.allow_leading_whitespace {
+        while start_pos < header_len && is_json_ws(header_bytes[start_pos]) {
+            start_pos += 1u64
+        }
+        if start_pos >= header_len {
+            fail .InvalidHeaderStart { byte: 0u8 }
+        }
+    }
+    if header_bytes[start_pos] != 123u8 {
+        fail .InvalidHeaderStart { byte: header_bytes[start_pos] }
+    }
+    (header_len, start_pos + 1u64)
+}
+
+/// Parse `data_offsets: [start, end]` with strict 2-element array validation.
+@inline
+priv fn parse_data_offsets(mut sc: JsonScanner) -> (u64, u64) fails { SafeTensorError } {
+    sc.skip_ws()
+    if sc.pos >= sc.h.len() || sc.h[sc.pos] != 91u8 {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidOffsets }
+    }
+    sc.pos += 1u64
+    sc.skip_ws()
+    let start: u64 = sc.parse_u64()?
+    sc.skip_ws()
+    if sc.pos >= sc.h.len() || sc.h[sc.pos] != 44u8 {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidOffsets }
+    }
+    sc.pos += 1u64
+    sc.skip_ws()
+    let end: u64 = sc.parse_u64()?
+    sc.skip_ws()
+    if sc.pos >= sc.h.len() || sc.h[sc.pos] != 93u8 {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidOffsets }
+    }
+    sc.pos += 1u64
+    (start, end)
+}
+
+// ---------------------------------------------------------------------------
+// Public Metadata, TensorRecord, TensorView, SafeTensors
+// ---------------------------------------------------------------------------
+
+/// A key-value string pair from the optional `"__metadata__"` header object.
+@derive(Eq, Show)
+pub struct MetadataEntry {
+    pub key: str
+    pub value: str
+}
+
+/// Compact `@derive(Copy)` descriptor of one tensor inside a parsed `Metadata` arena.
+@derive(Copy, Eq, Show)
+pub struct TensorRecord {
+    /// Starting byte offset of the unescaped UTF-8 tensor name in `Metadata`'s name buffer.
+    pub name_start: u64
+    /// Byte length of the tensor name.
+    pub name_len: u64
+    /// Tensor element data type.
+    pub dtype: Dtype
+    /// Starting index of this tensor's dimensions in `Metadata`'s flat shape arena.
+    pub shape_start: u64
+    /// Tensor rank (number of dimensions; `0` for scalars `[]`).
+    pub shape_len: u64
+    /// Start byte offset relative to the beginning of the data section (`data_offsets[0]`).
+    pub data_start: u64
+    /// Exclusive end byte offset relative to the beginning of the data section (`data_offsets[1]`).
+    pub data_end: u64
+    /// Absolute start byte offset in the complete SafeTensors file buffer.
+    pub file_start: u64
+    /// Absolute exclusive end byte offset in the complete SafeTensors file buffer.
+    pub file_end: u64
+}
+
+/// Return the zero-copy byte slice of `rec` from the original SafeTensors file `buffer`.
+@inline(always)
+pub fn TensorRecord.data_slice(rec: TensorRecord, file_buffer: [u8]) -> [u8] {
+    file_buffer[rec.file_start..rec.file_end]
+}
+
+/// Return the tensor's `(start, end)` offsets relative to the data section.
+@inline(always)
+pub fn TensorRecord.data_offsets(rec: TensorRecord) -> (u64, u64) {
+    (rec.data_start, rec.data_end)
+}
+
+/// Return the tensor's payload byte length (`data_end - data_start`).
+@inline(always)
+pub fn TensorRecord.data_len(rec: TensorRecord) -> u64 {
+    rec.data_end - rec.data_start
+}
+
+/// Zero-copy view of a single validated tensor inside a SafeTensors buffer.
+@derive(Copy)
+pub struct TensorView {
+    /// Unescaped UTF-8 name bytes of the tensor.
+    pub name: [u8]
+    /// Tensor element data type.
+    pub dtype: Dtype
+    /// Zero-copy slice of tensor dimensions (`[]` for 0-D scalar tensors).
+    pub shape: [u64]
+    /// Start byte offset relative to the data section.
+    pub data_start: u64
+    /// Exclusive end byte offset relative to the data section.
+    pub data_end: u64
+    /// Zero-copy slice directly referencing the tensor's bytes in the file buffer.
+    pub data: [u8]
+}
+
+/// Return the tensor's `(start, end)` offsets relative to the data section.
+@inline(always)
+pub fn TensorView.data_offsets(tv: TensorView) -> (u64, u64) {
+    (tv.data_start, tv.data_end)
+}
+
+/// Return the tensor's byte length (`tv.data.len()`).
+@inline(always)
+pub fn TensorView.data_len(tv: TensorView) -> u64 {
+    tv.data.len()
+}
+
+/// Return the tensor's element count (`product(shape)`).
+@inline
+pub fn TensorView.nelements(tv: TensorView) -> u64 fails { SafeTensorError } {
+    shape_nelements(tv.shape, 0u64)?
+}
+
+/// Slice a raw data-section buffer using `tv`'s validated offsets (`tv.data_start..tv.data_end`).
+@inline(always)
+pub fn TensorView.data_slice(tv: TensorView, data_section: [u8]) -> [u8] {
+    data_section[tv.data_start..tv.data_end]
+}
+
+/// Owned, strictly validated SafeTensors header metadata with O(1) hash lookup by tensor name.
+///
+/// Uses a flat arena layout (single name buffer, single shape buffer, open-addressing hash slots)
+/// instead of per-tensor heap allocations.
+pub struct Metadata {
+    priv header_len: u64
+    priv data_offset: u64
+    priv data_len: u64
+    priv has_metadata: bool
+    priv metadata_entries: Vec<MetadataEntry>
+    priv tensors: Vec<TensorRecord>
+    priv name_buf: std.bytes.Bytes
+    priv shapes: Vec<u64>
+    priv index_slots: Vec<u64>
+    priv index_mask: u64
+    priv offset_order: Vec<u64>
+}
+
+/// Deserialized, strictly validated zero-copy SafeTensors archive bound to the input file buffer.
+pub struct SafeTensors {
+    priv meta: Metadata
+    priv data: [u8]
+}
+
+// ---------------------------------------------------------------------------
+// Open-Addressing Hash Table Helpers for O(1) Duplicate Check & Lookup
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn next_pow2_min(v: u64, min_cap: u64) -> u64 {
+    let cap: u64 = min_cap
+    while cap < v && cap <= 0x4000_0000u64 {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+@overflow(wrap)
+priv fn rehash_slots(
+    tensors: [TensorRecord],
+    name_bytes: [u8],
+    new_cap: u64,
+) -> (Vec<u64>, u64) {
+    let slots: Vec<u64> = Vec.filled<u64>(new_cap, 0u64)
+    let mask: u64 = new_cap - 1u64
+    let i: u64 = 0u64
+    let n: u64 = tensors.len()
+    while i < n {
+        let rec: TensorRecord = tensors[i]
+        let nm: [u8] = name_bytes[rec.name_start..rec.name_start + rec.name_len]
+        let slot: u64 = fnv1a_bytes(nm) & mask
+        while slots[slot] != 0u64 {
+            slot = (slot + 1u64) & mask
+        }
+        slots[slot] = i + 1u64
+        i += 1u64
+    }
+    (move slots, mask)
+}
+
+@overflow(wrap)
+priv fn lookup_slot(
+    slots: [u64],
+    mask: u64,
+    tensors: [TensorRecord],
+    name_bytes: [u8],
+    key: [u8],
+) -> Option<u64> {
+    if slots.len() == 0u64 {
+        return .None
+    }
+    let slot: u64 = fnv1a_bytes(key) & mask
+    loop {
+        let entry: u64 = slots[slot]
+        if entry == 0u64 {
+            return .None
+        }
+        let idx: u64 = entry - 1u64
+        let rec: TensorRecord = tensors[idx]
+        if rec.name_len == key.len()
+            && eq_bytes(name_bytes[rec.name_start..rec.name_start + rec.name_len], key)
+        {
+            return .Some(idx)
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iterative O(N log N) Heapsort Helpers (Zero Recursion, Zero Extra Allocation)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn offset_lt(tensors: [TensorRecord], a: u64, b: u64) -> bool {
+    let ra: TensorRecord = tensors[a]
+    let rb: TensorRecord = tensors[b]
+    if ra.data_start != rb.data_start {
+        return ra.data_start < rb.data_start
+    }
+    ra.data_end < rb.data_end
+}
+
+priv fn sift_down_offsets(mut order: [u64], tensors: [TensorRecord], start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            break
+        }
+        let swap_idx: u64 = root
+        if offset_lt(tensors, order[swap_idx], order[child]) {
+            swap_idx = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && offset_lt(tensors, order[swap_idx], order[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_offset_order(mut order: Vec<u64>, tensors: [TensorRecord]) {
+    let n: u64 = order.len()
+    if n <= 1u64 {
+        return ()
+    }
+    let slice: [u64] = order.view_of_mut()
+    let i: u64 = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_offsets(mut slice, tensors, i, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u64 = slice[0u64]
+        slice[0u64] = slice[end]
+        slice[end] = tmp
+        sift_down_offsets(mut slice, tensors, 0u64, end)
+    }
+}
+
+@inline(always)
+priv fn name_lt(tensors: [TensorRecord], name_bytes: [u8], a: u64, b: u64) -> bool {
+    let ra: TensorRecord = tensors[a]
+    let rb: TensorRecord = tensors[b]
+    let na: [u8] = name_bytes[ra.name_start..ra.name_start + ra.name_len]
+    let nb: [u8] = name_bytes[rb.name_start..rb.name_start + rb.name_len]
+    std.bytes.cmp(na, nb) == .Less
+}
+
+priv fn sift_down_names(mut order: [u64], tensors: [TensorRecord], name_bytes: [u8], start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            break
+        }
+        let swap_idx: u64 = root
+        if name_lt(tensors, name_bytes, order[swap_idx], order[child]) {
+            swap_idx = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && name_lt(tensors, name_bytes, order[swap_idx], order[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_name_order(mut order: Vec<u64>, tensors: [TensorRecord], name_bytes: [u8]) {
+    let n: u64 = order.len()
+    if n <= 1u64 {
+        return ()
+    }
+    let slice: [u64] = order.view_of_mut()
+    let i: u64 = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_names(mut slice, tensors, name_bytes, i, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u64 = slice[0u64]
+        slice[0u64] = slice[end]
+        slice[end] = tmp
+        sift_down_names(mut slice, tensors, name_bytes, 0u64, end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata Parsing & Strict Validation
+// ---------------------------------------------------------------------------
+
+/// Parse `__metadata__` object (or `null`), rejecting duplicate keys and non-string values.
+priv fn parse_metadata_object(
+    mut sc: JsonScanner,
+    mut entries: Vec<MetadataEntry>,
+) -> bool fails { SafeTensorError } {
+    sc.skip_ws()
+    if sc.pos >= sc.h.len() {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+    }
+    // Accept `"__metadata__": null` matching serde Option<Map>
+    if sc.h[sc.pos] == 110u8 {
+        if sc.h.len() - sc.pos >= 4u64
+            && sc.h[sc.pos + 1u64] == 117u8
+            && sc.h[sc.pos + 2u64] == 108u8
+            && sc.h[sc.pos + 3u64] == 108u8
+        {
+            sc.pos += 4u64
+            return false
+        }
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+    }
+    if sc.h[sc.pos] != 123u8 {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+    }
+    sc.pos += 1u64
+    sc.skip_ws()
+    if sc.pos < sc.h.len() && sc.h[sc.pos] == 125u8 {
+        sc.pos += 1u64
+        return true
+    }
+
+    let seen_set: Set<str> = Set.new<str>()
+    let using_set: bool = false
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    loop {
+        sc.skip_ws()
+        let key_off: u64 = sc.pos
+        let raw_k: RawJsonStr = sc.scan_string()?
+        scratch.clear()
+        decode_json_string_into(sc.h, raw_k, mut scratch)?
+        let k_str: str = scratch.to_str() catch {
+            std.Malformed { at } => fail .InvalidHeader { offset: at },
+        }
+
+        // Duplicate metadata key check (O(1) via Set once > 16 entries, zero Set alloc for typical files)
+        if using_set {
+            if !seen_set.insert(k_str.clone()) {
+                fail .InvalidHeaderDeserialization { offset: key_off, code: .DuplicateMetadataKey }
+            }
+        } else {
+            let j: u64 = 0u64
+            let en: u64 = entries.len()
+            while j < en {
+                if entries[j].key == k_str {
+                    fail .InvalidHeaderDeserialization { offset: key_off, code: .DuplicateMetadataKey }
+                }
+                j += 1u64
+            }
+            if en >= 16u64 {
+                using_set = true
+                let k: u64 = 0u64
+                while k < en {
+                    let _ = seen_set.insert(entries[k].key.clone())
+                    k += 1u64
+                }
+                let _ = seen_set.insert(k_str.clone())
+            }
+        }
+
+        sc.skip_ws()
+        sc.expect_byte(58u8)?
+        sc.skip_ws()
+        if sc.pos >= sc.h.len() || sc.h[sc.pos] != 34u8 {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+        }
+        let raw_v: RawJsonStr = sc.scan_string()?
+        scratch.clear()
+        decode_json_string_into(sc.h, raw_v, mut scratch)?
+        let v_str: str = scratch.to_str() catch {
+            std.Malformed { at } => fail .InvalidHeader { offset: at },
+        }
+        entries.push(MetadataEntry { key: move k_str, value: move v_str })
+
+        sc.skip_ws()
+        if sc.pos >= sc.h.len() {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+        }
+        let sep: u8 = sc.h[sc.pos]
+        if sep == 125u8 {
+            sc.pos += 1u64
+            return true
+        }
+        if sep != 44u8 {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+        }
+        sc.pos += 1u64
+    }
+}
+
+/// Parse one tensor descriptor object `{ "dtype": ..., "shape": [...], "data_offsets": [s, e] }`.
+@inline
+priv fn parse_tensor_descriptor(
+    mut sc: JsonScanner,
+    mut shapes: Vec<u64>,
+) -> (Dtype, u64, u64, u64, u64) fails { SafeTensorError } {
+    sc.skip_ws()
+    sc.expect_byte(123u8)?
+    let seen: u8 = 0u8
+    let dtype: Dtype = .U8
+    let shape_start: u64 = 0u64
+    let shape_len: u64 = 0u64
+    let data_start: u64 = 0u64
+    let data_end: u64 = 0u64
+
+    sc.skip_ws()
+    if sc.pos < sc.h.len() && sc.h[sc.pos] == 125u8 {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .MissingField }
+    }
+
+    loop {
+        sc.skip_ws()
+        let fld_off: u64 = sc.pos
+        let raw_fld: RawJsonStr = sc.scan_string()?
+        sc.skip_ws()
+        sc.expect_byte(58u8)?
+        sc.skip_ws()
+
+        if raw_str_eq_lit(sc.h, raw_fld, "dtype")? {
+            if (seen & 1u8) != 0u8 {
+                fail .InvalidHeaderDeserialization { offset: fld_off, code: .DuplicateField }
+            }
+            seen = seen | 1u8
+            let raw_dt: RawJsonStr = sc.scan_string()?
+            dtype = parse_dtype_raw(sc.h, raw_dt)?
+        } else if raw_str_eq_lit(sc.h, raw_fld, "shape")? {
+            if (seen & 2u8) != 0u8 {
+                fail .InvalidHeaderDeserialization { offset: fld_off, code: .DuplicateField }
+            }
+            seen = seen | 2u8
+            sc.expect_byte(91u8)?
+            shape_start = shapes.len()
+            sc.skip_ws()
+            if sc.pos < sc.h.len() && sc.h[sc.pos] == 93u8 {
+                sc.pos += 1u64
+            } else {
+                loop {
+                    sc.skip_ws()
+                    let dim: u64 = sc.parse_u64()?
+                    shapes.push(dim)
+                    sc.skip_ws()
+                    if sc.pos >= sc.h.len() {
+                        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+                    }
+                    let ch: u8 = sc.h[sc.pos]
+                    if ch == 93u8 {
+                        sc.pos += 1u64
+                        break
+                    }
+                    if ch != 44u8 {
+                        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+                    }
+                    sc.pos += 1u64
+                }
+            }
+            shape_len = shapes.len() - shape_start
+        } else if raw_str_eq_lit(sc.h, raw_fld, "data_offsets")? {
+            if (seen & 4u8) != 0u8 {
+                fail .InvalidHeaderDeserialization { offset: fld_off, code: .DuplicateField }
+            }
+            seen = seen | 4u8
+            let pair: (u64, u64) = parse_data_offsets(mut sc)?
+            data_start = pair.0
+            data_end = pair.1
+        } else {
+            fail .InvalidHeaderDeserialization { offset: fld_off, code: .UnknownField }
+        }
+
+        sc.skip_ws()
+        if sc.pos >= sc.h.len() {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+        }
+        let sep: u8 = sc.h[sc.pos]
+        if sep == 125u8 {
+            sc.pos += 1u64
+            break
+        }
+        if sep != 44u8 {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+        }
+        sc.pos += 1u64
+    }
+
+    if seen != 7u8 {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .MissingField }
+    }
+    (dtype, shape_start, shape_len, data_start, data_end)
+}
+
+/// Parse and strictly validate SafeTensors metadata from a complete file buffer.
+pub fn read_metadata_with_options(buffer: [u8], opts: ParseOptions) -> Metadata fails { SafeTensorError } {
+    let frame: (u64, u64) = validate_frame_and_open(buffer, opts)?
+    let header_len: u64 = frame.0
+    let body_start: u64 = frame.1
+    let data_offset: u64 = HEADER_LEN_BYTES + header_len
+    let data_len: u64 = buffer.len() - data_offset
+    let header_bytes: [u8] = buffer[HEADER_LEN_BYTES..data_offset]
+
+    // Bounded initial capacities (caps against huge __metadata__ strings)
+    let est_tensors: u64 = header_len / 64u64
+    let capped_est: u64 = if est_tensors > 4096u64 { 4096u64 } else { est_tensors }
+    let init_slots: u64 = next_pow2_min(capped_est * 2u64, 16u64)
+
+    let metadata_entries: Vec<MetadataEntry> = []
+    let has_metadata: bool = false
+    let saw_metadata_key: bool = false
+    let tensors: Vec<TensorRecord> = Vec.with_capacity<TensorRecord>(capped_est)
+    let name_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(capped_est * 32u64)
+    let shapes: Vec<u64> = Vec.with_capacity<u64>(capped_est * 3u64)
+    let index_slots: Vec<u64> = Vec.filled<u64>(init_slots, 0u64)
+    let index_mask: u64 = init_slots - 1u64
+
+    let sc: JsonScanner = JsonScanner.new(header_bytes, body_start)
+    sc.skip_ws()
+
+    let in_order: bool = true
+    let prev_s: u64 = 0u64
+    let prev_e: u64 = 0u64
+
+    if sc.pos < header_len && header_bytes[sc.pos] == 125u8 {
+        sc.pos += 1u64
+    } else {
+        loop {
+            sc.skip_ws()
+            let key_off: u64 = sc.pos
+            let raw_key: RawJsonStr = sc.scan_string()?
+            sc.skip_ws()
+            sc.expect_byte(58u8)?
+
+            if raw_str_eq_lit(header_bytes, raw_key, "__metadata__")? {
+                if saw_metadata_key {
+                    fail .InvalidHeaderDeserialization { offset: key_off, code: .DuplicateMetadataKey }
+                }
+                saw_metadata_key = true
+                has_metadata = parse_metadata_object(mut sc, mut metadata_entries)?
+            } else {
+                let name_start: u64 = name_buf.len()
+                decode_json_string_into(header_bytes, raw_key, mut name_buf)?
+                let name_len: u64 = name_buf.len() - name_start
+
+                let desc: (Dtype, u64, u64, u64, u64) = parse_tensor_descriptor(mut sc, mut shapes)?
+                let dtype: Dtype = desc.0
+                let shape_start: u64 = desc.1
+                let shape_len: u64 = desc.2
+                let d_start: u64 = desc.3
+                let d_end: u64 = desc.4
+
+                let cur_idx: u64 = tensors.len()
+                // Grow hash table at 50% load factor before probing/inserting
+                if (cur_idx + 1u64) * 2u64 >= index_slots.len() {
+                    let rebuilt: (Vec<u64>, u64) = rehash_slots(
+                        tensors.view_of(),
+                        name_buf.view_of(),
+                        index_slots.len() * 2u64,
+                    )
+                    index_slots = move rebuilt.0
+                    index_mask = rebuilt.1
+                }
+
+                // Probe for duplicate key and insert in O(1)
+                let key_slice: [u8] = name_buf.view_of()[name_start..name_start + name_len]
+                let slot: u64 = fnv1a_bytes(key_slice) & index_mask
+                loop {
+                    let existing: u64 = index_slots[slot]
+                    if existing == 0u64 {
+                        index_slots[slot] = cur_idx + 1u64
+                        break
+                    }
+                    let prev_rec: TensorRecord = tensors[existing - 1u64]
+                    if prev_rec.name_len == name_len
+                        && eq_bytes(
+                            name_buf.view_of()[prev_rec.name_start..prev_rec.name_start + prev_rec.name_len],
+                            key_slice,
+                        )
+                    {
+                        fail .InvalidHeaderDeserialization { offset: key_off, code: .DuplicateTensorKey }
+                    }
+                    slot = (slot + 1u64) & index_mask
+                }
+
+                if cur_idx > 0u64 {
+                    if d_start < prev_s || (d_start == prev_s && d_end < prev_e) {
+                        in_order = false
+                    }
+                }
+                prev_s = d_start
+                prev_e = d_end
+
+                tensors.push(TensorRecord {
+                    name_start,
+                    name_len,
+                    dtype,
+                    shape_start,
+                    shape_len,
+                    data_start: d_start,
+                    data_end: d_end,
+                    file_start: 0u64,
+                    file_end: 0u64,
+                })
+            }
+
+            sc.skip_ws()
+            if sc.pos >= header_len {
+                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+            }
+            let sep: u8 = header_bytes[sc.pos]
+            if sep == 125u8 {
+                sc.pos += 1u64
+                break
+            }
+            if sep != 44u8 {
+                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+            }
+            sc.pos += 1u64
+        }
+    }
+
+    // Only RFC 8259 whitespace (typically 0x20 padding) allowed after closing '}'
+    sc.skip_ws()
+    if sc.pos != header_len {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .TrailingData }
+    }
+
+    // Build offset ordering (O(N) fast path when already monotonic; O(N log N) heapsort otherwise)
+    let count: u64 = tensors.len()
+    let offset_order: Vec<u64> = Vec.with_capacity<u64>(count)
+    let oi: u64 = 0u64
+    while oi < count {
+        offset_order.push(oi)
+        oi += 1u64
+    }
+    if !in_order {
+        sort_offset_order(mut offset_order, tensors.view_of())
+    }
+
+    // Strict contiguity, bounds, overflow, alignment, and element*dtype byte-size validation
+    let cursor: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < count {
+        let tidx: u64 = offset_order[vi]
+        let rec: TensorRecord = tensors[tidx]
+        if rec.data_start != cursor || rec.data_end < rec.data_start {
+            fail .InvalidOffset { tensor_index: tidx, start: rec.data_start, end: rec.data_end }
+        }
+        cursor = rec.data_end
+
+        let shp: [u64] = shapes.view_of()[rec.shape_start..rec.shape_start + rec.shape_len]
+        let expected_bytes: u64 = rec.dtype.shape_byte_size(shp, tidx)?
+        let actual_bytes: u64 = rec.data_end - rec.data_start
+        if actual_bytes != expected_bytes {
+            fail .TensorInvalidInfo { tensor_index: tidx, expected_bytes, actual_bytes }
+        }
+        vi += 1u64
+    }
+
+    // Exact buffer coverage check (rejects truncated files AND trailing polyglot bytes)
+    if cursor != data_len {
+        fail .MetadataIncompleteBuffer { expected_data_len: cursor, actual_data_len: data_len }
+    }
+
+    // Populate absolute file offsets now that data_start <= data_end <= data_len is proven
+    let fi: u64 = 0u64
+    while fi < count {
+        let r: TensorRecord = tensors[fi]
+        tensors[fi] = TensorRecord {
+            name_start: r.name_start,
+            name_len: r.name_len,
+            dtype: r.dtype,
+            shape_start: r.shape_start,
+            shape_len: r.shape_len,
+            data_start: r.data_start,
+            data_end: r.data_end,
+            file_start: data_offset + r.data_start,
+            file_end: data_offset + r.data_end,
+        }
+        fi += 1u64
+    }
+
+    Metadata {
+        header_len,
+        data_offset,
+        data_len,
+        has_metadata,
+        metadata_entries: move metadata_entries,
+        tensors: move tensors,
+        name_buf: move name_buf,
+        shapes: move shapes,
+        index_slots: move index_slots,
+        index_mask,
+        offset_order: move offset_order,
+    }
+}
+
+/// Parse and strictly validate SafeTensors metadata using default strict options.
+@inline
+pub fn read_metadata(buffer: [u8]) -> Metadata fails { SafeTensorError } {
+    read_metadata_with_options(buffer, ParseOptions.strict())?
+}
+
+/// Deserialize and strictly validate a SafeTensors buffer into a zero-copy `SafeTensors` archive.
+@inline
+pub fn deserialize_with_options(buffer: [u8], opts: ParseOptions) -> SafeTensors fails { SafeTensorError } {
+    let meta: Metadata = read_metadata_with_options(buffer, opts)?
+    let data: [u8] = buffer[meta.data_offset..buffer.len()]
+    SafeTensors { meta: move meta, data }
+}
+
+/// Deserialize and strictly validate a SafeTensors buffer using default strict options.
+@inline
+pub fn deserialize(buffer: [u8]) -> SafeTensors fails { SafeTensorError } {
+    deserialize_with_options(buffer, ParseOptions.strict())?
+}
+
+// ---------------------------------------------------------------------------
+// Metadata Methods
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn Metadata.len(m: Metadata) -> u64 {
+    m.tensors.len()
+}
+
+@inline(always)
+pub fn Metadata.is_empty(m: Metadata) -> bool {
+    m.tensors.len() == 0u64
+}
+
+@inline(always)
+pub fn Metadata.header_len(m: Metadata) -> u64 {
+    m.header_len
+}
+
+@inline(always)
+pub fn Metadata.data_offset(m: Metadata) -> u64 {
+    m.data_offset
+}
+
+@inline(always)
+pub fn Metadata.data_len(m: Metadata) -> u64 {
+    m.data_len
+}
+
+@inline(always)
+pub fn Metadata.has_metadata(m: Metadata) -> bool {
+    m.has_metadata
+}
+
+@inline(always)
+pub fn Metadata.metadata_len(m: Metadata) -> u64 {
+    m.metadata_entries.len()
+}
+
+@inline(always)
+pub fn Metadata.metadata_entries_view(m: Metadata) -> [MetadataEntry] {
+    m.metadata_entries.view_of()
+}
+
+/// Look up a `"__metadata__"` entry by key without allocating.
+pub fn Metadata.metadata_get(m: Metadata, key: str) -> Option<view str> {
+    let i: u64 = 0u64
+    let n: u64 = m.metadata_entries.len()
+    while i < n {
+        if m.metadata_entries[i].key == key {
+            return .Some(m.metadata_entries[i].value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Materialize `"__metadata__"` into an owned `Map<str, str>`.
+pub fn Metadata.metadata_map(m: Metadata) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let i: u64 = 0u64
+    let n: u64 = m.metadata_entries.len()
+    while i < n {
+        out.insert(m.metadata_entries[i].key.clone(), m.metadata_entries[i].value.clone())
+        i += 1u64
+    }
+    out
+}
+
+/// O(1) lookup of a tensor's index by UTF-8 name bytes (zero allocations).
+@inline
+pub fn Metadata.tensor_index_bytes(m: Metadata, name: [u8]) -> Option<u64> {
+    lookup_slot(
+        m.index_slots.view_of(),
+        m.index_mask,
+        m.tensors.view_of(),
+        m.name_buf.view_of(),
+        name,
+    )
+}
+
+/// O(1) lookup of a tensor's index by `str` name (zero allocations).
+@inline(always)
+pub fn Metadata.tensor_index(m: Metadata, name: str) -> Option<u64> {
+    m.tensor_index_bytes(name)
+}
+
+/// O(1) lookup of a tensor's `TensorRecord` by `str` name (zero allocations).
+@inline
+pub fn Metadata.info(m: Metadata, name: str) -> Option<TensorRecord> {
+    match m.tensor_index(name) {
+        .Some(idx) => .Some(m.tensors[idx]),
+        .None => .None,
+    }
+}
+
+/// Retrieve the `TensorRecord` at `idx` (`0 <= idx < m.len()`).
+@inline(always)
+pub fn Metadata.tensor_record(m: Metadata, idx: u64) -> TensorRecord fails { SafeTensorError } {
+    if idx >= m.tensors.len() {
+        fail .TensorNotFound
+    }
+    m.tensors[idx]
+}
+
+/// Return the unescaped UTF-8 name bytes of tensor `idx` without allocating.
+@inline(always)
+pub fn Metadata.tensor_name_bytes(m: Metadata, idx: u64) -> [u8] fails { SafeTensorError } {
+    if idx >= m.tensors.len() {
+        fail .TensorNotFound
+    }
+    let rec: TensorRecord = m.tensors[idx]
+    m.name_buf.view_of()[rec.name_start..rec.name_start + rec.name_len]
+}
+
+/// Return the zero-copy shape slice `[u64]` of tensor `idx`.
+@inline(always)
+pub fn Metadata.tensor_shape(m: Metadata, idx: u64) -> [u64] fails { SafeTensorError } {
+    if idx >= m.tensors.len() {
+        fail .TensorNotFound
+    }
+    let rec: TensorRecord = m.tensors[idx]
+    m.shapes.view_of()[rec.shape_start..rec.shape_start + rec.shape_len]
+}
+
+/// Return the zero-copy data slice of tensor `idx` from the full SafeTensors `file_buffer`.
+@inline(always)
+pub fn Metadata.data_slice_at(m: Metadata, idx: u64, file_buffer: [u8]) -> [u8] fails { SafeTensorError } {
+    if idx >= m.tensors.len() {
+        fail .TensorNotFound
+    }
+    let rec: TensorRecord = m.tensors[idx]
+    file_buffer[rec.file_start..rec.file_end]
+}
+
+/// Return tensor indices in non-decreasing file `data_offsets` order.
+@inline(always)
+pub fn Metadata.offset_order(m: Metadata) -> [u64] {
+    m.offset_order.view_of()
+}
+
+/// Return tensor indices sorted lexicographically by UTF-8 tensor name (no string allocations).
+pub fn Metadata.sorted_name_indices(m: Metadata) -> Vec<u64> {
+    let count: u64 = m.tensors.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    let names: [u8] = m.name_buf.view_of()
+    let recs: [TensorRecord] = m.tensors.view_of()
+    let already_sorted: bool = true
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 && already_sorted {
+            if name_lt(recs, names, i, i - 1u64) {
+                already_sorted = false
+            }
+        }
+        order.push(i)
+        i += 1u64
+    }
+    if !already_sorted {
+        sort_name_order(mut order, recs, names)
+    }
+    order
+}
+
+/// Return owned tensor names in header declaration order.
+pub fn Metadata.names(m: Metadata) -> Vec<str> fails { SafeTensorError } {
+    let count: u64 = m.tensors.len()
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let nb: [u8] = m.name_buf.view_of()
+    let i: u64 = 0u64
+    while i < count {
+        let rec: TensorRecord = m.tensors[i]
+        let s: str = std.bytes.to_str(nb[rec.name_start..rec.name_start + rec.name_len]) catch {
+            std.Malformed { at } => fail .InvalidHeader { offset: at },
+        }
+        out.push(move s)
+        i += 1u64
+    }
+    out
+}
+
+/// Return owned tensor names sorted lexicographically by UTF-8 byte order.
+pub fn Metadata.names_sorted(m: Metadata) -> Vec<str> fails { SafeTensorError } {
+    let order: Vec<u64> = m.sorted_name_indices()
+    let count: u64 = order.len()
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let nb: [u8] = m.name_buf.view_of()
+    let i: u64 = 0u64
+    while i < count {
+        let rec: TensorRecord = m.tensors[order[i]]
+        let s: str = std.bytes.to_str(nb[rec.name_start..rec.name_start + rec.name_len]) catch {
+            std.Malformed { at } => fail .InvalidHeader { offset: at },
+        }
+        out.push(move s)
+        i += 1u64
+    }
+    out
+}
+
+/// Return owned tensor names ordered by ascending file `data_offsets`.
+pub fn Metadata.offset_keys(m: Metadata) -> Vec<str> fails { SafeTensorError } {
+    let count: u64 = m.offset_order.len()
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let nb: [u8] = m.name_buf.view_of()
+    let i: u64 = 0u64
+    while i < count {
+        let rec: TensorRecord = m.tensors[m.offset_order[i]]
+        let s: str = std.bytes.to_str(nb[rec.name_start..rec.name_start + rec.name_len]) catch {
+            std.Malformed { at } => fail .InvalidHeader { offset: at },
+        }
+        out.push(move s)
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SafeTensors Methods
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn SafeTensors.deserialize(buffer: [u8]) -> SafeTensors fails { SafeTensorError } {
+    deserialize(buffer)?
+}
+
+@inline(always)
+pub fn SafeTensors.deserialize_with_options(buffer: [u8], opts: ParseOptions) -> SafeTensors fails { SafeTensorError } {
+    deserialize_with_options(buffer, opts)?
+}
+
+@inline(always)
+pub fn SafeTensors.read_metadata(buffer: [u8]) -> Metadata fails { SafeTensorError } {
+    read_metadata(buffer)?
+}
+
+/// Bind an already-validated `Metadata` to its original file buffer without re-parsing.
+@inline
+pub fn SafeTensors.from_metadata(move meta: Metadata, file_buffer: [u8]) -> SafeTensors fails { SafeTensorError } {
+    if meta.data_offset > file_buffer.len() || file_buffer.len() - meta.data_offset != meta.data_len {
+        fail .MetadataIncompleteBuffer {
+            expected_data_len: meta.data_len,
+            actual_data_len: if meta.data_offset <= file_buffer.len() {
+                file_buffer.len() - meta.data_offset
+            } else {
+                0u64
+            },
+        }
+    }
+    let data: [u8] = file_buffer[meta.data_offset..file_buffer.len()]
+    SafeTensors { meta: move meta, data }
+}
+
+@inline(always)
+pub fn SafeTensors.len(st: SafeTensors) -> u64 {
+    st.meta.len()
+}
+
+@inline(always)
+pub fn SafeTensors.is_empty(st: SafeTensors) -> bool {
+    st.meta.is_empty()
+}
+
+@inline(always)
+pub fn SafeTensors.header_len(st: SafeTensors) -> u64 {
+    st.meta.header_len
+}
+
+@inline(always)
+pub fn SafeTensors.data_offset(st: SafeTensors) -> u64 {
+    st.meta.data_offset
+}
+
+@inline(always)
+pub fn SafeTensors.data_len(st: SafeTensors) -> u64 {
+    st.meta.data_len
+}
+
+@inline(always)
+pub fn SafeTensors.data_section(st: SafeTensors) -> [u8] {
+    st.data
+}
+
+@inline(always)
+pub fn SafeTensors.has_metadata(st: SafeTensors) -> bool {
+    st.meta.has_metadata
+}
+
+@inline(always)
+pub fn SafeTensors.metadata_len(st: SafeTensors) -> u64 {
+    st.meta.metadata_len()
+}
+
+@inline(always)
+pub fn SafeTensors.metadata_entries_view(st: SafeTensors) -> [MetadataEntry] {
+    st.meta.metadata_entries_view()
+}
+
+@inline(always)
+pub fn SafeTensors.metadata_get(st: SafeTensors, key: str) -> Option<view str> {
+    st.meta.metadata_get(key)
+}
+
+@inline(always)
+pub fn SafeTensors.metadata_map(st: SafeTensors) -> Map<str, str> {
+    st.meta.metadata_map()
+}
+
+@inline(always)
+pub fn SafeTensors.contains(st: SafeTensors, name: str) -> bool {
+    st.meta.tensor_index(name).is_some()
+}
+
+/// Zero-copy tensor lookup by index (`0 <= idx < st.len()`), zero heap allocations.
+@inline(always)
+pub fn SafeTensors.tensor_at(st: SafeTensors, idx: u64) -> TensorView fails { SafeTensorError } {
+    if idx >= st.meta.tensors.len() {
+        fail .TensorNotFound
+    }
+    let rec: TensorRecord = st.meta.tensors[idx]
+    TensorView {
+        name: st.meta.name_buf.view_of()[rec.name_start..rec.name_start + rec.name_len],
+        dtype: rec.dtype,
+        shape: st.meta.shapes.view_of()[rec.shape_start..rec.shape_start + rec.shape_len],
+        data_start: rec.data_start,
+        data_end: rec.data_end,
+        data: st.data[rec.data_start..rec.data_end],
+    }
+}
+
+/// O(1) zero-copy tensor lookup by UTF-8 name bytes, zero heap allocations.
+@inline
+pub fn SafeTensors.tensor_bytes(st: SafeTensors, name: [u8]) -> TensorView fails { SafeTensorError } {
+    match st.meta.tensor_index_bytes(name) {
+        .Some(idx) => st.tensor_at(idx)?,
+        .None => fail .TensorNotFound,
+    }
+}
+
+/// O(1) zero-copy tensor lookup by `str` name, zero heap allocations.
+@inline(always)
+pub fn SafeTensors.tensor(st: SafeTensors, name: str) -> TensorView fails { SafeTensorError } {
+    st.tensor_bytes(name)?
+}
+
+@inline(always)
+pub fn SafeTensors.tensor_name_bytes(st: SafeTensors, idx: u64) -> [u8] fails { SafeTensorError } {
+    st.meta.tensor_name_bytes(idx)?
+}
+
+@inline(always)
+pub fn SafeTensors.sorted_name_indices(st: SafeTensors) -> Vec<u64> {
+    st.meta.sorted_name_indices()
+}
+
+@inline(always)
+pub fn SafeTensors.offset_order(st: SafeTensors) -> [u64] {
+    st.meta.offset_order()
+}
+
+@inline(always)
+pub fn SafeTensors.names(st: SafeTensors) -> Vec<str> fails { SafeTensorError } {
+    st.meta.names()?
+}
+
+@inline(always)
+pub fn SafeTensors.names_sorted(st: SafeTensors) -> Vec<str> fails { SafeTensorError } {
+    st.meta.names_sorted()?
+}
+
+@inline(always)
+pub fn SafeTensors.offset_keys(st: SafeTensors) -> Vec<str> fails { SafeTensorError } {
+    st.meta.offset_keys()?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming API: HeaderTensorIter & validate_and_scan
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` tensor item yielded by `HeaderTensorIter`.
+@derive(Copy)
+pub struct ScannedTensor {
+    /// Raw JSON string bytes of the tensor name inside the header (exact UTF-8 when `!name_has_escape`).
+    pub name_raw: [u8]
+    /// `true` if `name_raw` contains JSON backslash escape sequences.
+    pub name_has_escape: bool
+    /// Tensor element data type.
+    pub dtype: Dtype
+    /// Inline fixed-capacity shape buffer (`shape_buf[0..rank]`).
+    pub shape_buf: [u64; 16]
+    /// Number of dimensions (`0..=16`).
+    pub rank: u64
+    /// Start byte offset relative to the data section.
+    pub data_start: u64
+    /// Exclusive end byte offset relative to the data section.
+    pub data_end: u64
+    /// Zero-copy slice into the original SafeTensors buffer (`data_section[data_start..data_end]`).
+    pub data: [u8]
+}
+
+/// Summary returned by `validate_and_scan` after strict validation.
+@derive(Copy, Eq, Show)
+pub struct ScanSummary {
+    /// Byte length of the JSON header.
+    pub header_len: u64
+    /// Byte length of the tensor data section.
+    pub data_len: u64
+    /// Total number of validated tensors.
+    pub tensor_count: u64
+    /// Number of key-value pairs in `"__metadata__"` (`0` if absent).
+    pub metadata_count: u64
+    /// `true` if validation completed on the zero-allocation streaming fast path.
+    pub zero_alloc_fast_path: bool
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over tensors in a SafeTensors buffer.
+///
+/// Validates framing, SIMD UTF-8, strict RFC 8259 JSON syntax, `"__metadata__"` string-only values,
+/// strict tensor descriptor fields, checked shape*dtype byte sizes, sub-byte alignment, and buffer
+/// bounds — all with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+@derive(Copy)
+pub struct HeaderTensorIter {
+    priv header: [u8]
+    priv data: [u8]
+    priv pos: u64
+    priv done: bool
+    priv first_entry: bool
+    priv saw_metadata: bool
+    priv metadata_count: u64
+    priv metadata_strictly_ascending: bool
+    priv tensor_count: u64
+    priv cursor: u64
+    priv in_order_contiguous: bool
+    priv names_strictly_ascending: bool
+    priv saw_escaped_name: bool
+    priv prev_name_start: u64
+    priv prev_name_end: u64
+}
+
+/// Construct a new zero-allocation `HeaderTensorIter` with custom `ParseOptions`.
+@inline
+pub fn HeaderTensorIter.new_with_options(buffer: [u8], opts: ParseOptions) -> HeaderTensorIter fails { SafeTensorError } {
+    let frame: (u64, u64) = validate_frame_and_open(buffer, opts)?
+    let header_len: u64 = frame.0
+    let body_start: u64 = frame.1
+    let data_offset: u64 = HEADER_LEN_BYTES + header_len
+    HeaderTensorIter {
+        header: buffer[HEADER_LEN_BYTES..data_offset],
+        data: buffer[data_offset..buffer.len()],
+        pos: body_start,
+        done: false,
+        first_entry: true,
+        saw_metadata: false,
+        metadata_count: 0u64,
+        metadata_strictly_ascending: true,
+        tensor_count: 0u64,
+        cursor: 0u64,
+        in_order_contiguous: true,
+        names_strictly_ascending: true,
+        saw_escaped_name: false,
+        prev_name_start: 0u64,
+        prev_name_end: 0u64,
+    }
+}
+
+/// Construct a new zero-allocation `HeaderTensorIter` with default strict options.
+@inline(always)
+pub fn HeaderTensorIter.new(buffer: [u8]) -> HeaderTensorIter fails { SafeTensorError } {
+    HeaderTensorIter.new_with_options(buffer, ParseOptions.strict())?
+}
+
+@inline(always)
+pub fn HeaderTensorIter.tensor_count(it: HeaderTensorIter) -> u64 {
+    it.tensor_count
+}
+
+@inline(always)
+pub fn HeaderTensorIter.metadata_count(it: HeaderTensorIter) -> u64 {
+    it.metadata_count
+}
+
+@inline(always)
+pub fn HeaderTensorIter.header_len(it: HeaderTensorIter) -> u64 {
+    it.header.len()
+}
+
+@inline(always)
+pub fn HeaderTensorIter.data_len(it: HeaderTensorIter) -> u64 {
+    it.data.len()
+}
+
+/// Return `true` when iteration finished with every tensor strictly contiguous from `0` to `data_len`.
+@inline(always)
+pub fn HeaderTensorIter.is_contiguous_and_complete(it: HeaderTensorIter) -> bool {
+    it.done && it.in_order_contiguous && it.cursor == it.data.len()
+}
+
+/// Skip and validate `"__metadata__"` without heap allocation, tracking whether keys are strictly ascending.
+priv fn scan_metadata_zero_alloc(mut sc: JsonScanner) -> (u64, bool) fails { SafeTensorError } {
+    sc.skip_ws()
+    if sc.pos >= sc.h.len() {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+    }
+    if sc.h[sc.pos] == 110u8 {
+        if sc.h.len() - sc.pos >= 4u64
+            && sc.h[sc.pos + 1u64] == 117u8
+            && sc.h[sc.pos + 2u64] == 108u8
+            && sc.h[sc.pos + 3u64] == 108u8
+        {
+            sc.pos += 4u64
+            return (0u64, true)
+        }
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+    }
+    if sc.h[sc.pos] != 123u8 {
+        fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+    }
+    sc.pos += 1u64
+    sc.skip_ws()
+    if sc.pos < sc.h.len() && sc.h[sc.pos] == 125u8 {
+        sc.pos += 1u64
+        return (0u64, true)
+    }
+
+    let count: u64 = 0u64
+    let strictly_asc: bool = true
+    let prev_s: u64 = 0u64
+    let prev_e: u64 = 0u64
+
+    loop {
+        sc.skip_ws()
+        let key_off: u64 = sc.pos
+        let raw_k: RawJsonStr = sc.scan_string()?
+        if raw_k.has_escape {
+            strictly_asc = false
+        } else if count > 0u64 && strictly_asc {
+            let cmp: std.Ordering = std.bytes.cmp(sc.h[prev_s..prev_e], sc.h[raw_k.start..raw_k.end])
+            if cmp == .Equal {
+                fail .InvalidHeaderDeserialization { offset: key_off, code: .DuplicateMetadataKey }
+            }
+            if cmp == .Greater {
+                strictly_asc = false
+            }
+        }
+        prev_s = raw_k.start
+        prev_e = raw_k.end
+        count += 1u64
+
+        sc.skip_ws()
+        sc.expect_byte(58u8)?
+        sc.skip_ws()
+        if sc.pos >= sc.h.len() || sc.h[sc.pos] != 34u8 {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .NonStringMetadata }
+        }
+        let _ = sc.scan_string()?
+
+        sc.skip_ws()
+        if sc.pos >= sc.h.len() {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+        }
+        let sep: u8 = sc.h[sc.pos]
+        if sep == 125u8 {
+            sc.pos += 1u64
+            return (count, strictly_asc)
+        }
+        if sep != 44u8 {
+            fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+        }
+        sc.pos += 1u64
+    }
+}
+
+/// Yield the next validated `ScannedTensor` with **0 heap allocations**, or `.None` at header end.
+pub fn HeaderTensorIter.next(mut it: HeaderTensorIter) -> Option<ScannedTensor> fails { SafeTensorError } {
+    if it.done {
+        return .None
+    }
+    let sc: JsonScanner = JsonScanner.new(it.header, it.pos)
+    loop {
+        sc.skip_ws()
+        if it.first_entry {
+            it.first_entry = false
+            if sc.pos < it.header.len() && it.header[sc.pos] == 125u8 {
+                sc.pos += 1u64
+                sc.skip_ws()
+                if sc.pos != it.header.len() {
+                    fail .InvalidHeaderDeserialization { offset: sc.pos, code: .TrailingData }
+                }
+                it.pos = sc.pos
+                it.done = true
+                if it.in_order_contiguous && it.cursor != it.data.len() {
+                    fail .MetadataIncompleteBuffer {
+                        expected_data_len: it.cursor,
+                        actual_data_len: it.data.len(),
+                    }
+                }
+                return .None
+            }
+        } else {
+            if sc.pos >= it.header.len() {
+                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+            }
+            let sep: u8 = it.header[sc.pos]
+            if sep == 125u8 {
+                sc.pos += 1u64
+                sc.skip_ws()
+                if sc.pos != it.header.len() {
+                    fail .InvalidHeaderDeserialization { offset: sc.pos, code: .TrailingData }
+                }
+                it.pos = sc.pos
+                it.done = true
+                if it.in_order_contiguous && it.cursor != it.data.len() {
+                    fail .MetadataIncompleteBuffer {
+                        expected_data_len: it.cursor,
+                        actual_data_len: it.data.len(),
+                    }
+                }
+                return .None
+            }
+            if sep != 44u8 {
+                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+            }
+            sc.pos += 1u64
+            sc.skip_ws()
+        }
+
+        let key_off: u64 = sc.pos
+        let raw_key: RawJsonStr = sc.scan_string()?
+        sc.skip_ws()
+        sc.expect_byte(58u8)?
+
+        if raw_str_eq_lit(it.header, raw_key, "__metadata__")? {
+            if it.saw_metadata {
+                fail .InvalidHeaderDeserialization { offset: key_off, code: .DuplicateMetadataKey }
+            }
+            it.saw_metadata = true
+            let mres: (u64, bool) = scan_metadata_zero_alloc(mut sc)?
+            it.metadata_count = mres.0
+            it.metadata_strictly_ascending = mres.1
+            // Continue loop to fetch the next tensor entry
+        } else {
+            // Parse tensor object into stack storage
+            sc.skip_ws()
+            sc.expect_byte(123u8)?
+            let seen: u8 = 0u8
+            let dtype: Dtype = .U8
+            let shape_buf: [u64; 16] = [0u64; 16]
+            let rank: u64 = 0u64
+            let d_start: u64 = 0u64
+            let d_end: u64 = 0u64
+
+            sc.skip_ws()
+            if sc.pos < it.header.len() && it.header[sc.pos] == 125u8 {
+                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .MissingField }
+            }
+            loop {
+                sc.skip_ws()
+                let fld_off: u64 = sc.pos
+                let raw_fld: RawJsonStr = sc.scan_string()?
+                sc.skip_ws()
+                sc.expect_byte(58u8)?
+                sc.skip_ws()
+
+                if raw_str_eq_lit(it.header, raw_fld, "dtype")? {
+                    if (seen & 1u8) != 0u8 {
+                        fail .InvalidHeaderDeserialization { offset: fld_off, code: .DuplicateField }
+                    }
+                    seen = seen | 1u8
+                    let raw_dt: RawJsonStr = sc.scan_string()?
+                    dtype = parse_dtype_raw(it.header, raw_dt)?
+                } else if raw_str_eq_lit(it.header, raw_fld, "shape")? {
+                    if (seen & 2u8) != 0u8 {
+                        fail .InvalidHeaderDeserialization { offset: fld_off, code: .DuplicateField }
+                    }
+                    seen = seen | 2u8
+                    sc.expect_byte(91u8)?
+                    sc.skip_ws()
+                    if sc.pos < it.header.len() && it.header[sc.pos] == 93u8 {
+                        sc.pos += 1u64
+                    } else {
+                        loop {
+                            sc.skip_ws()
+                            let dim: u64 = sc.parse_u64()?
+                            if rank >= MAX_INLINE_RANK {
+                                fail .ShapeRankExceeded { rank: rank + 1u64, max_rank: MAX_INLINE_RANK }
+                            }
+                            shape_buf[rank] = dim
+                            rank += 1u64
+                            sc.skip_ws()
+                            if sc.pos >= it.header.len() {
+                                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+                            }
+                            let ch: u8 = it.header[sc.pos]
+                            if ch == 93u8 {
+                                sc.pos += 1u64
+                                break
+                            }
+                            if ch != 44u8 {
+                                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+                            }
+                            sc.pos += 1u64
+                        }
+                    }
+                } else if raw_str_eq_lit(it.header, raw_fld, "data_offsets")? {
+                    if (seen & 4u8) != 0u8 {
+                        fail .InvalidHeaderDeserialization { offset: fld_off, code: .DuplicateField }
+                    }
+                    seen = seen | 4u8
+                    let pair: (u64, u64) = parse_data_offsets(mut sc)?
+                    d_start = pair.0
+                    d_end = pair.1
+                } else {
+                    fail .InvalidHeaderDeserialization { offset: fld_off, code: .UnknownField }
+                }
+
+                sc.skip_ws()
+                if sc.pos >= it.header.len() {
+                    fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+                }
+                let sep2: u8 = it.header[sc.pos]
+                if sep2 == 125u8 {
+                    sc.pos += 1u64
+                    break
+                }
+                if sep2 != 44u8 {
+                    fail .InvalidHeaderDeserialization { offset: sc.pos, code: .InvalidSyntax }
+                }
+                sc.pos += 1u64
+            }
+
+            if seen != 7u8 {
+                fail .InvalidHeaderDeserialization { offset: sc.pos, code: .MissingField }
+            }
+
+            let tidx: u64 = it.tensor_count
+            if d_end < d_start {
+                fail .InvalidOffset { tensor_index: tidx, start: d_start, end: d_end }
+            }
+            let expected_bytes: u64 = dtype.shape_byte_size(shape_buf[0u64..rank], tidx)?
+            let actual_bytes: u64 = d_end - d_start
+            if actual_bytes != expected_bytes {
+                fail .TensorInvalidInfo { tensor_index: tidx, expected_bytes, actual_bytes }
+            }
+            if d_end > it.data.len() {
+                fail .MetadataIncompleteBuffer { expected_data_len: d_end, actual_data_len: it.data.len() }
+            }
+
+            // Track ordering & uniqueness invariants for zero-alloc fast validation
+            if d_start != it.cursor {
+                it.in_order_contiguous = false
+            } else {
+                it.cursor = d_end
+            }
+            if raw_key.has_escape {
+                it.saw_escaped_name = true
+                it.names_strictly_ascending = false
+            } else if tidx > 0u64 && it.names_strictly_ascending {
+                let ord: std.Ordering = std.bytes.cmp(
+                    it.header[it.prev_name_start..it.prev_name_end],
+                    it.header[raw_key.start..raw_key.end],
+                )
+                if ord == .Equal {
+                    fail .InvalidHeaderDeserialization { offset: key_off, code: .DuplicateTensorKey }
+                }
+                if ord == .Greater {
+                    it.names_strictly_ascending = false
+                }
+            }
+            it.prev_name_start = raw_key.start
+            it.prev_name_end = raw_key.end
+            it.tensor_count += 1u64
+            it.pos = sc.pos
+
+            return .Some(ScannedTensor {
+                name_raw: it.header[raw_key.start..raw_key.end],
+                name_has_escape: raw_key.has_escape,
+                dtype,
+                shape_buf,
+                rank,
+                data_start: d_start,
+                data_end: d_end,
+                data: it.data[d_start..d_end],
+            })
+        }
+    }
+}
+
+/// Strictly validate an entire SafeTensors file buffer and return a `ScanSummary`.
+///
+/// Runs on a **0-heap-allocation fast path** whenever tensor offsets are contiguous in file
+/// order and tensor/metadata keys are strictly ascending without JSON escapes; automatically
+/// falls back to full indexed `read_metadata_with_options` otherwise so duplicate-key and
+/// out-of-order contiguity checks are never bypassed.
+pub fn validate_and_scan_with_options(buffer: [u8], opts: ParseOptions) -> ScanSummary fails { SafeTensorError } {
+    let it: HeaderTensorIter = HeaderTensorIter.new_with_options(buffer, opts)?
+    let need_fallback: bool = false
+    loop {
+        let step: Option<ScannedTensor> = it.next() catch {
+            SafeTensorError.ShapeRankExceeded { .. } => {
+                need_fallback = true
+                break
+            },
+            e => fail e,
+        }
+        match step {
+            .Some(_) => {},
+            .None => break,
+        }
+    }
+
+    if !need_fallback
+        && it.done
+        && it.in_order_contiguous
+        && it.cursor == it.data.len()
+        && !it.saw_escaped_name
+        && it.names_strictly_ascending
+        && it.metadata_strictly_ascending
+    {
+        return ScanSummary {
+            header_len: it.header.len(),
+            data_len: it.data.len(),
+            tensor_count: it.tensor_count,
+            metadata_count: it.metadata_count,
+            zero_alloc_fast_path: true,
+        }
+    }
+
+    let meta: Metadata = read_metadata_with_options(buffer, opts)?
+    ScanSummary {
+        header_len: meta.header_len,
+        data_len: meta.data_len,
+        tensor_count: meta.len(),
+        metadata_count: meta.metadata_len(),
+        zero_alloc_fast_path: false,
+    }
+}
+
+/// Strictly validate an entire SafeTensors buffer using default strict options.
+@inline
+pub fn validate_and_scan(buffer: [u8]) -> ScanSummary fails { SafeTensorError } {
+    validate_and_scan_with_options(buffer, ParseOptions.strict())?
+}

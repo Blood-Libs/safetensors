@@ -1,0 +1,235 @@
+/// Unit tests for all 22 official SafeTensors dtypes, checked sizing/overflow/alignment math,
+/// and zero-allocation typed weight readers (`F32`, `F64`, `F16`, `BF16`, `F8`, `F4`, `C64`, ints).
+namespace safetensors
+
+test "dtype_all_22_official_roundtrip_and_bitsize" {
+    let all: [Dtype; 22] = [
+        .Bool, .F4, .F6E2M3, .F6E3M2,
+        .U8, .I8, .F8E5M2, .F8E4M3, .F8E8M0, .F8E4M3Fnuz, .F8E5M2Fnuz,
+        .I16, .U16, .F16, .BF16,
+        .I32, .U32, .F32,
+        .C64, .F64, .I64, .U64,
+    ]
+    let expected_bits: [u64; 22] = [
+        8u64, 4u64, 6u64, 6u64,
+        8u64, 8u64, 8u64, 8u64, 8u64, 8u64, 8u64,
+        16u64, 16u64, 16u64, 16u64,
+        32u64, 32u64, 32u64,
+        64u64, 64u64, 64u64, 64u64,
+    ]
+    let expected_names: [str; 22] = [
+        "BOOL", "F4", "F6_E2M3", "F6_E3M2",
+        "U8", "I8", "F8_E5M2", "F8_E4M3", "F8_E8M0", "F8_E4M3FNUZ", "F8_E5M2FNUZ",
+        "I16", "U16", "F16", "BF16",
+        "I32", "U32", "F32",
+        "C64", "F64", "I64", "U64",
+    ]
+
+    let i: u64 = 0u64
+    while i < 22u64 {
+        let d: Dtype = all[i]
+        assert d.bitsize() == expected_bits[i]
+        assert d.size() == expected_bits[i] / 8u64
+        assert d.rank() == i.to_u8()
+        assert d.as_str() == expected_names[i]
+        let parsed: Dtype = parse_dtype(expected_names[i])?
+        assert parsed == d
+        assert d.is_sub_byte() == (expected_bits[i] < 8u64)
+        let align: u64 = d.alignment()
+        assert align == 1u64 || align == 2u64 || align == 4u64 || align == 8u64
+        i += 1u64
+    }
+}
+
+test "dtype_parse_rejects_invalid_names" {
+    let bad: [str; 10] = [
+        "", "f32", "bool", "F320", "F128", "BF16 ", " BF16", "INT32", "F8_E4M4", "C128",
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let r: Result<Dtype, SafeTensorError> = try parse_dtype(bad[i])
+        assert r is .Err(.InvalidHeaderDeserialization { code: .UnknownDtype, .. })
+        i += 1u64
+    }
+}
+
+test "dtype_byte_size_subbyte_and_overflow" {
+    // Normal sizes
+    assert Dtype.F32.byte_size(10u64)? == 40u64
+    assert Dtype.C64.byte_size(3u64)? == 24u64
+    assert Dtype.Bool.byte_size(7u64)? == 7u64
+    assert Dtype.F4.byte_size(2u64)? == 1u64
+    assert Dtype.F4.byte_size(0u64)? == 0u64
+    assert Dtype.F6E2M3.byte_size(4u64)? == 3u64
+    assert Dtype.F6E3M2.byte_size(8u64)? == 6u64
+
+    // Sub-byte misalignment
+    let r_f4: Result<u64, SafeTensorError> = try Dtype.F4.byte_size(3u64)
+    assert r_f4 is .Err(.MisalignedSlice { bits: 12u64, .. })
+
+    let r_f6: Result<u64, SafeTensorError> = try Dtype.F6E2M3.byte_size(2u64)
+    assert r_f6 is .Err(.MisalignedSlice { bits: 12u64, .. })
+
+    // Checked overflow on nelements * bitsize
+    let r_ovf: Result<u64, SafeTensorError> = try Dtype.F32.byte_size(std.u64.MAX)
+    assert r_ovf is .Err(.ValidationOverflow { .. })
+
+    // Zero dim with overflowing non-zero dims must still fail ValidationOverflow
+    let bad_shape: [u64; 3] = [0u64, 4_294_967_296u64, 4_294_967_296u64]
+    let r_zero_ovf: Result<u64, SafeTensorError> = try Dtype.F32.shape_byte_size(bad_shape, 0u64)
+    assert r_zero_ovf is .Err(.ValidationOverflow { .. })
+
+    // Scalar [] shape has 1 element
+    let empty_shape: [u64; 0] = []
+    assert Dtype.I32.shape_byte_size(empty_shape, 0u64)? == 4u64
+    let r_scalar_f4: Result<u64, SafeTensorError> = try Dtype.F4.shape_byte_size(empty_shape, 0u64)
+    assert r_scalar_f4 is .Err(.MisalignedSlice { bits: 4u64, .. })
+}
+
+test "numeric_typed_int_float_and_complex_readers" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le((1.5f32).to_bits())
+    b.push_u32_le((-42.25f32).to_bits())
+    assert read_f32_le(b.view_of(), 0u64)?.to_bits() == (1.5f32).to_bits()
+    assert read_f32_le(b.view_of(), 1u64)?.to_bits() == (-42.25f32).to_bits()
+
+    let c: (f32, f32) = read_c64_le(b.view_of(), 0u64)?
+    assert c.0.to_bits() == (1.5f32).to_bits()
+    assert c.1.to_bits() == (-42.25f32).to_bits()
+
+    let d64: std.bytes.Bytes = std.bytes.Bytes.new()
+    d64.push_u64_le((3.141592653589793f64).to_bits())
+    d64.push_u64_le((-123456789012345i64).to_u64())
+    assert read_f64_le(d64.view_of(), 0u64)?.to_bits() == (3.141592653589793f64).to_bits()
+    assert read_i64_le(d64.view_of(), 1u64)? == -123456789012345i64
+    assert read_u64_le(d64.view_of(), 0u64)? == (3.141592653589793f64).to_bits()
+
+    let i32b: std.bytes.Bytes = std.bytes.Bytes.new()
+    i32b.push_u32_le((-2_000_000_000i32).to_u32())
+    i32b.push_u32_le(0xDEAD_BEEFu32)
+    assert read_i32_le(i32b.view_of(), 0u64)? == -2_000_000_000i32
+    assert read_u32_le(i32b.view_of(), 1u64)? == 0xDEAD_BEEFu32
+
+    let i16b: std.bytes.Bytes = std.bytes.Bytes.new()
+    i16b.push_u16_le((-32000i16).to_u16())
+    i16b.push_u16_le(65000u16)
+    assert read_i16_le(i16b.view_of(), 0u64)? == -32000i16
+    assert read_u16_le(i16b.view_of(), 1u64)? == 65000u16
+
+    let raw8: [u8; 4] = [0u8, 1u8, 0xFFu8, 0xA5u8]
+    assert !read_bool(raw8, 0u64)?
+    assert read_bool(raw8, 1u64)?
+    assert read_u8(raw8, 2u64)? == 255u8
+    assert read_i8(raw8, 2u64)? == -1i8
+    assert read_f4_nibble(raw8, 6u64)? == 0x05u8
+    assert read_f4_nibble(raw8, 7u64)? == 0x0Au8
+
+    // Bounds check including extreme index u64::MAX must fail cleanly without overflow trap
+    let r_oob: Result<f32, SafeTensorError> = try read_f32_le(b.view_of(), std.u64.MAX)
+    assert r_oob is .Err(.ElementOutOfBounds { .. })
+}
+
+test "numeric_f16_ieee754_exact_values_and_specials" {
+    assert f16_bits_to_f32(0x0000u16).to_bits() == 0x0000_0000u32
+    assert f16_bits_to_f32(0x8000u16).to_bits() == 0x8000_0000u32
+    assert f16_bits_to_f32(0x3C00u16).to_bits() == (1.0f32).to_bits()
+    assert f16_bits_to_f32(0xC000u16).to_bits() == (-2.0f32).to_bits()
+    assert f16_bits_to_f32(0x7BFFu16).to_bits() == (65504.0f32).to_bits()
+    assert f16_bits_to_f32(0x0400u16).to_bits() == 0x3880_0000u32 // 2^-14
+    assert f16_bits_to_f32(0x0001u16).to_bits() == 0x3380_0000u32 // 2^-24
+    assert f16_bits_to_f32(0x03FFu16).to_bits() == 0x387F_C000u32 // 1023 * 2^-24
+    assert f16_bits_to_f32(0x7C00u16).to_bits() == 0x7F80_0000u32 // +Inf
+    assert f16_bits_to_f32(0xFC00u16).to_bits() == 0xFF80_0000u32 // -Inf
+    let nan_bits: u32 = f16_bits_to_f32(0x7E01u16).to_bits()
+    assert (nan_bits & 0x7F80_0000u32) == 0x7F80_0000u32
+    assert (nan_bits & 0x007F_FFFFu32) != 0u32
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_u16_le(0x3C00u16)
+    raw.push_u16_le(0xC000u16)
+    raw.push_u16_le(f32_to_f16_bits(0.125f32))
+    assert read_f16_to_f32(raw.view_of(), 0u64)?.to_bits() == (1.0f32).to_bits()
+    assert read_f16_to_f32(raw.view_of(), 1u64)?.to_bits() == (-2.0f32).to_bits()
+    assert read_f16_to_f32(raw.view_of(), 2u64)?.to_bits() == (0.125f32).to_bits()
+}
+
+test "numeric_bf16_and_fp8_exact_conversions" {
+    assert bf16_bits_to_f32(0x0000u16).to_bits() == 0x0000_0000u32
+    assert bf16_bits_to_f32(0x8000u16).to_bits() == 0x8000_0000u32
+    assert bf16_bits_to_f32(0x3F80u16).to_bits() == (1.0f32).to_bits()
+    assert bf16_bits_to_f32(0xC060u16).to_bits() == (-3.5f32).to_bits()
+    assert bf16_bits_to_f32(0x7F80u16).to_bits() == 0x7F80_0000u32
+    assert bf16_bits_to_f32(0xFF80u16).to_bits() == 0xFF80_0000u32
+
+    assert f32_to_bf16_bits(1.0f32) == 0x3F80u16
+    assert f32_to_bf16_bits(-3.5f32) == 0xC060u16
+    // Tie-to-even: 0x3F80_8000 (LSB 0) stays 0x3F80; 0x3F81_8000 (LSB 1) rounds up to 0x3F82
+    assert f32_to_bf16_bits(std.f32.from_bits(0x3F80_8000u32)) == 0x3F80u16
+    assert f32_to_bf16_bits(std.f32.from_bits(0x3F81_8000u32)) == 0x3F82u16
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_u16_le(0x3F80u16)
+    raw.push_u16_le(0xC060u16)
+    assert read_bf16_to_f32(raw.view_of(), 0u64)?.to_bits() == (1.0f32).to_bits()
+    assert read_bf16_to_f32(raw.view_of(), 1u64)?.to_bits() == (-3.5f32).to_bits()
+
+    // FP8 E4M3FN
+    assert f8_e4m3_to_f32(0x00u8).to_bits() == 0x0000_0000u32
+    assert f8_e4m3_to_f32(0x80u8).to_bits() == 0x8000_0000u32
+    assert f8_e4m3_to_f32(0x38u8).to_bits() == (1.0f32).to_bits()
+    assert f8_e4m3_to_f32(0x7Eu8).to_bits() == (448.0f32).to_bits()
+    assert f8_e4m3_to_f32(0x01u8).to_bits() == 0x3B00_0000u32 // 2^-9
+    let e4m3_nan: u32 = f8_e4m3_to_f32(0x7Fu8).to_bits()
+    assert (e4m3_nan & 0x7F80_0000u32) == 0x7F80_0000u32 && (e4m3_nan & 0x007F_FFFFu32) != 0u32
+
+    // FP8 E5M2
+    assert f8_e5m2_to_f32(0x3Cu8).to_bits() == (1.0f32).to_bits()
+    assert f8_e5m2_to_f32(0x7Cu8).to_bits() == 0x7F80_0000u32 // +Inf
+    assert f8_e5m2_to_f32(0xFCu8).to_bits() == 0xFF80_0000u32 // -Inf
+}
+
+test "numeric_f16_subnormal_and_overflow_rounding" {
+    assert f32_to_f16_bits(100000.0f32) == 0x7C00u16
+    assert f32_to_f16_bits(-100000.0f32) == 0xFC00u16
+    assert f32_to_f16_bits(1.0e-10f32) == 0x0000u16
+    assert f32_to_f16_bits(-1.0e-10f32) == 0x8000u16
+    assert f32_to_f16_bits(std.f32.from_bits(0x3380_0000u32)) == 0x0001u16
+    assert f32_to_f16_bits(std.f32.from_bits(0xB380_0000u32)) == 0x8001u16
+    let qn: u16 = f32_to_f16_bits(std.f32.from_bits(0x7FC0_0001u32))
+    assert (qn & 0x7C00u16) == 0x7C00u16 && (qn & 0x03FFu16) != 0u16
+}
+
+test "numeric_f8_e4m3_subnormals_and_negatives" {
+    assert f8_e4m3_to_f32(0xB8u8).to_bits() == (-1.0f32).to_bits()
+    assert f8_e4m3_to_f32(0xFEu8).to_bits() == (-448.0f32).to_bits()
+    assert f8_e4m3_to_f32(0x04u8).to_bits() == 0x3C00_0000u32 // 4 * 2^-9 = 2^-7
+    let neg_nan: u32 = f8_e4m3_to_f32(0xFFu8).to_bits()
+    assert (neg_nan & 0x8000_0000u32) != 0u32
+    assert (neg_nan & 0x7F80_0000u32) == 0x7F80_0000u32
+    assert (neg_nan & 0x007F_FFFFu32) != 0u32
+}
+
+test "numeric_c64_and_f4_bounds_checks" {
+    let short7: [u8; 7] = [0u8; 7]
+    let r_c64: Result<(f32, f32), SafeTensorError> = try read_c64_le(short7, 0u64)
+    assert r_c64 is .Err(.ElementOutOfBounds { index: 0u64, len: 0u64 })
+
+    let one_byte: [u8; 1] = [0xD4u8]
+    assert read_f4_nibble(one_byte, 0u64)? == 0x04u8
+    assert read_f4_nibble(one_byte, 1u64)? == 0x0Du8
+    let r_f4: Result<u8, SafeTensorError> = try read_f4_nibble(one_byte, 2u64)
+    assert r_f4 is .Err(.ElementOutOfBounds { index: 2u64, len: 2u64 })
+}
+
+test "dtype_shape_nelements_scalar_zero_and_overflow" {
+    let empty_s: [u64; 0] = []
+    assert shape_nelements(empty_s, 0u64)? == 1u64
+    let d3: [u64; 3] = [2u64, 3u64, 4u64]
+    assert shape_nelements(d3, 0u64)? == 24u64
+    let dz: [u64; 3] = [2u64, 0u64, 4u64]
+    assert shape_nelements(dz, 0u64)? == 0u64
+
+    let big: [u64; 2] = [4_294_967_296u64, 4_294_967_296u64]
+    let r_ovf: Result<u64, SafeTensorError> = try shape_nelements(big, 7u64)
+    assert r_ovf is .Err(.ValidationOverflow { tensor_index: 7u64 })
+}

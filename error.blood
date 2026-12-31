@@ -1,0 +1,71 @@
+/// Zero-allocation error taxonomy for HuggingFace SafeTensors parsing, validation, and serialization.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation streaming scanners and
+/// `@budget(max_heap_allocs: 0)` callers remain heap-free even on failure paths.
+namespace safetensors
+
+/// Specific failure reason inside the JSON header of a SafeTensors file.
+@derive(Copy, Eq, Show)
+pub enum JsonErrorCode {
+    /// Unexpected token, malformed JSON structure, or premature end of header.
+    InvalidSyntax
+    /// Invalid string escape sequence, unescaped control character, or invalid UTF-16 surrogate.
+    InvalidEscape
+    /// Invalid or overflowing unsigned 64-bit integer in `shape` or `data_offsets`.
+    InvalidNumber
+    /// Unrecognized `dtype` string value.
+    UnknownDtype
+    /// Unknown field inside a tensor descriptor object.
+    UnknownField
+    /// Missing required field (`dtype`, `shape`, or `data_offsets`) in a tensor descriptor.
+    MissingField
+    /// Duplicate field inside a tensor descriptor object.
+    DuplicateField
+    /// Duplicate tensor name in the top-level header object (after JSON unescaping).
+    DuplicateTensorKey
+    /// Duplicate `"__metadata__"` key or duplicate key inside `"__metadata__"`.
+    DuplicateMetadataKey
+    /// Value inside `"__metadata__"` was not a JSON string, or `"__metadata__"` was not an object/null.
+    NonStringMetadata
+    /// `data_offsets` was not a 2-element array of unsigned 64-bit integers.
+    InvalidOffsets
+    /// Unexpected non-whitespace trailing bytes after the closing `}` of the JSON header.
+    TrailingData
+    /// Tensor name `"__metadata__"` is reserved for file-level string metadata.
+    ReservedTensorName
+}
+
+/// All recoverable failure modes in `safetensors`.
+@derive(Copy, Eq, Show)
+pub enum SafeTensorError {
+    /// File is smaller than the mandatory 8-byte little-endian header length prefix.
+    HeaderTooSmall { pub available: u64 }
+    /// Declared header size exceeds `MAX_HEADER_SIZE` (`100_000_000` bytes).
+    HeaderTooLarge { pub header_len: u64 }
+    /// Declared header size is zero or extends beyond the end of the file buffer.
+    InvalidHeaderLength { pub header_len: u64, pub available: u64 }
+    /// Header bytes are not valid UTF-8.
+    InvalidHeader { pub offset: u64 }
+    /// Header did not begin with `'{'` (`0x7B`).
+    InvalidHeaderStart { pub byte: u8 }
+    /// Header UTF-8 text is not valid SafeTensors JSON metadata.
+    InvalidHeaderDeserialization { pub offset: u64, pub code: JsonErrorCode }
+    /// Requested tensor name was not found in the archive.
+    TensorNotFound
+    /// Tensor `data_offsets` are inverted (`end < start`), overlapping, or leave a gap.
+    InvalidOffset { pub tensor_index: u64, pub start: u64, pub end: u64 }
+    /// Tensor byte span `end - start` does not match `shape * dtype.bitsize() / 8`.
+    TensorInvalidInfo { pub tensor_index: u64, pub expected_bytes: u64, pub actual_bytes: u64 }
+    /// Supplied tensor buffer length does not match `shape * dtype.bitsize() / 8`.
+    InvalidTensorView { pub dtype: Dtype, pub expected_bytes: u64, pub actual_bytes: u64 }
+    /// Declared tensor offsets do not cover the exact data buffer (truncated or trailing polyglot bytes).
+    MetadataIncompleteBuffer { pub expected_data_len: u64, pub actual_data_len: u64 }
+    /// Arithmetic overflow computing element count, bit size, or cumulative byte offset.
+    ValidationOverflow { pub tensor_index: u64 }
+    /// Sub-byte dtype (`F4`, `F6_E2M3`, `F6_E3M2`) total bit size is not a multiple of 8.
+    MisalignedSlice { pub tensor_index: u64, pub bits: u64 }
+    /// Streaming zero-allocation scanner encountered a tensor rank exceeding `MAX_INLINE_RANK`.
+    ShapeRankExceeded { pub rank: u64, pub max_rank: u64 }
+    /// Typed element read index was out of bounds for the tensor byte slice.
+    ElementOutOfBounds { pub index: u64, pub len: u64 }
+}

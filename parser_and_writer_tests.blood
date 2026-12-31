@@ -1,0 +1,767 @@
+/// Comprehensive unit and security-attack tests for SafeTensors parsing, strict validation,
+/// serialization byte-for-byte parity with `huggingface/safetensors 0.8.0`, and round-trips.
+namespace safetensors
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn make_raw_safetensors(header: [u8], payload: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + header.len() + payload.len())
+    out.push_u64_le(header.len())
+    out.push_bytes(header)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Upstream Byte-For-Byte Serialization & Deserialization Vectors
+// ---------------------------------------------------------------------------
+
+test "upstream_exact_serialization_f32" {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_u32_le((0.0f32).to_bits())
+    data.push_u32_le((1.0f32).to_bits())
+    data.push_u32_le((2.0f32).to_bits())
+    data.push_u32_le((3.0f32).to_bits())
+    data.push_u32_le((4.0f32).to_bits())
+    data.push_u32_le((5.0f32).to_bits())
+    let shp: Vec<u64> = [1u64, 2u64, 3u64]
+    let t0: TensorInput = TensorInput.new("attn.0", .F32, move shp, data.into_vec())?
+    let inputs: Vec<TensorInput> = [move t0]
+    let out: Vec<u8> = serialize(inputs.view_of(), [])?
+
+    let expected: [u8; 96] = [
+        64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        123u8, 34u8, 97u8, 116u8, 116u8, 110u8, 46u8, 48u8,
+        34u8, 58u8, 123u8, 34u8, 100u8, 116u8, 121u8, 112u8,
+        101u8, 34u8, 58u8, 34u8, 70u8, 51u8, 50u8, 34u8,
+        44u8, 34u8, 115u8, 104u8, 97u8, 112u8, 101u8, 34u8,
+        58u8, 91u8, 49u8, 44u8, 50u8, 44u8, 51u8, 93u8,
+        44u8, 34u8, 100u8, 97u8, 116u8, 97u8, 95u8, 111u8,
+        102u8, 102u8, 115u8, 101u8, 116u8, 115u8, 34u8, 58u8,
+        91u8, 48u8, 44u8, 50u8, 52u8, 93u8, 125u8, 125u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 128u8, 63u8,
+        0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 64u8, 64u8,
+        0u8, 0u8, 128u8, 64u8, 0u8, 0u8, 160u8, 64u8,
+    ]
+    assert bytes_eq(out.view_of(), expected)
+
+    let st: SafeTensors = deserialize(out.view_of())?
+    assert st.len() == 1u64
+    let tv: TensorView = st.tensor("attn.0")?
+    assert tv.dtype == .F32
+    assert tv.shape.len() == 3u64
+    assert tv.shape[0u64] == 1u64 && tv.shape[1u64] == 2u64 && tv.shape[2u64] == 3u64
+    assert read_f32_le(tv.data, 5u64)?.to_bits() == (5.0f32).to_bits()
+}
+
+test "upstream_exact_serialization_fp4_and_8byte_space_padding" {
+    let t_fp4: TensorInput = TensorInput.new("attn.0", .F4, [1u64, 2u64], [0u8])?
+    let out_fp4: Vec<u8> = serialize([move t_fp4], [])?
+    let expected_fp4: [u8; 73] = [
+        64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        123u8, 34u8, 97u8, 116u8, 116u8, 110u8, 46u8, 48u8,
+        34u8, 58u8, 123u8, 34u8, 100u8, 116u8, 121u8, 112u8,
+        101u8, 34u8, 58u8, 34u8, 70u8, 52u8, 34u8, 44u8,
+        34u8, 115u8, 104u8, 97u8, 112u8, 101u8, 34u8, 58u8,
+        91u8, 49u8, 44u8, 50u8, 93u8, 44u8, 34u8, 100u8,
+        97u8, 116u8, 97u8, 95u8, 111u8, 102u8, 102u8, 115u8,
+        101u8, 116u8, 115u8, 34u8, 58u8, 91u8, 48u8, 44u8,
+        49u8, 93u8, 125u8, 125u8, 32u8, 32u8, 32u8, 32u8,
+        0u8,
+    ]
+    assert bytes_eq(out_fp4.view_of(), expected_fp4)
+    let st_fp4: SafeTensors = deserialize(out_fp4.view_of())?
+    assert st_fp4.header_len() == 64u64
+    assert st_fp4.tensor("attn.0")?.dtype == .F4
+
+    // Matches upstream test_serialization_forced_alignement (7 padding spaces 0x20)
+    let fdata: std.bytes.Bytes = std.bytes.Bytes.new()
+    fdata.push_u32_le((0.0f32).to_bits())
+    fdata.push_u32_le((1.0f32).to_bits())
+    fdata.push_u32_le((2.0f32).to_bits())
+    fdata.push_u32_le((3.0f32).to_bits())
+    fdata.push_u32_le((4.0f32).to_bits())
+    fdata.push_u32_le((5.0f32).to_bits())
+    let t_al: TensorInput = TensorInput.new("attn0", .F32, [1u64, 1u64, 2u64, 3u64], fdata.into_vec())?
+    let out_al: Vec<u8> = serialize([move t_al], [])?
+    assert out_al.len() == 104u64
+    assert std.bytes.load_u64_le(out_al.view_of(), 0u64) == 72u64
+    let p: u64 = 73u64
+    while p < 80u64 {
+        assert out_al[p] == 32u8
+        p += 1u64
+    }
+    let st_al: SafeTensors = deserialize(out_al.view_of())?
+    assert st_al.data_offset() == 80u64
+    assert (st_al.data_offset() & 7u64) == 0u64
+}
+
+test "upstream_exact_empty_and_sorted_metadata" {
+    let empty_out: Vec<u8> = serialize([], [])?
+    let exp_empty: [u8; 16] = [
+        8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        123u8, 125u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8,
+    ]
+    assert bytes_eq(empty_out.view_of(), exp_empty)
+    let st0: SafeTensors = deserialize(empty_out.view_of())?
+    assert st0.is_empty()
+    assert st0.len() == 0u64
+    assert st0.data_len() == 0u64
+
+    let meta1: Vec<MetadataPair> = [MetadataPair.new("framework", "pt")]
+    let out1: Vec<u8> = serialize([], meta1.view_of())?
+    assert out1.len() == 48u64
+    assert std.bytes.load_u64_le(out1.view_of(), 0u64) == 40u64
+    let st1: SafeTensors = deserialize(out1.view_of())?
+    assert st1.len() == 0u64
+    assert st1.has_metadata()
+    match st1.metadata_get("framework") {
+        .Some(v) => assert v == "pt",
+        .None => assert false,
+    }
+
+    let fwd: Vec<MetadataPair> = [
+        MetadataPair.new("e", "e"),
+        MetadataPair.new("b", "b"),
+        MetadataPair.new("d", "d"),
+        MetadataPair.new("a", "a"),
+        MetadataPair.new("c", "c"),
+    ]
+    let bwd: Vec<MetadataPair> = [
+        MetadataPair.new("c", "c"),
+        MetadataPair.new("a", "a"),
+        MetadataPair.new("d", "d"),
+        MetadataPair.new("b", "b"),
+        MetadataPair.new("e", "e"),
+    ]
+    let out_f: Vec<u8> = serialize([], fwd.view_of())?
+    let out_b: Vec<u8> = serialize([], bwd.view_of())?
+    assert bytes_eq(out_f.view_of(), out_b.view_of())
+    let exp_hdr: str = "{\"__metadata__\":{\"a\":\"a\",\"b\":\"b\",\"c\":\"c\",\"d\":\"d\",\"e\":\"e\"}}"
+    assert bytes_eq(out_f.view_of()[8u64..8u64 + exp_hdr.len()], exp_hdr)
+}
+
+test "all_22_dtypes_single_file_roundtrip_and_layout" {
+    let inputs: Vec<TensorInput> = [
+        TensorInput.new("t00_bool", .Bool, [2u64], [0u8, 1u8])?,
+        TensorInput.new("t01_f4", .F4, [2u64, 2u64], [0x12u8, 0x34u8])?,
+        TensorInput.new("t02_f6_e2m3", .F6E2M3, [4u64], [1u8, 2u8, 3u8])?,
+        TensorInput.new("t03_f6_e3m2", .F6E3M2, [4u64], [4u8, 5u8, 6u8])?,
+        TensorInput.new("t04_u8", .U8, [3u64], [7u8, 8u8, 9u8])?,
+        TensorInput.new("t05_i8", .I8, [2u64], [0xFEu8, 0x01u8])?,
+        TensorInput.new("t06_f8_e5m2", .F8E5M2, [2u64], [0x3Cu8, 0xC0u8])?,
+        TensorInput.new("t07_f8_e4m3", .F8E4M3, [2u64], [0x38u8, 0x7Eu8])?,
+        TensorInput.new("t08_f8_e8m0", .F8E8M0, [2u64], [0x7Fu8, 0x80u8])?,
+        TensorInput.new("t09_f8_e4m3fnuz", .F8E4M3Fnuz, [1u64], [0x40u8])?,
+        TensorInput.new("t10_f8_e5m2fnuz", .F8E5M2Fnuz, [1u64], [0x40u8])?,
+        TensorInput.new("t11_i16", .I16, [2u64], [1u8, 0u8, 0xFFu8, 0xFFu8])?,
+        TensorInput.new("t12_u16", .U16, [1u64], [0x34u8, 0x12u8])?,
+        TensorInput.new("t13_f16", .F16, [2u64], [0x00u8, 0x3Cu8, 0x00u8, 0xC0u8])?,
+        TensorInput.new("t14_bf16", .BF16, [2u64], [0x80u8, 0x3Fu8, 0x60u8, 0xC0u8])?,
+        TensorInput.new("t15_i32", .I32, [1u64], [0x01u8, 0x00u8, 0x00u8, 0x00u8])?,
+        TensorInput.new("t16_u32", .U32, [1u64], [0xEFu8, 0xBEu8, 0xADu8, 0xDEu8])?,
+        TensorInput.new("t17_f32", .F32, [1u64], [0x00u8, 0x00u8, 0x80u8, 0x3Fu8])?,
+        TensorInput.new("t18_c64", .C64, [1u64], [0u8, 0u8, 128u8, 63u8, 0u8, 0u8, 0u8, 64u8])?,
+        TensorInput.new("t19_f64", .F64, [1u64], [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xF0u8, 0x3Fu8])?,
+        TensorInput.new("t20_i64", .I64, [1u64], [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?,
+        TensorInput.new("t21_u64", .U64, [1u64], [0x08u8, 0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8])?,
+    ]
+    let meta: Vec<MetadataPair> = [
+        MetadataPair.new("format", "pt"),
+        MetadataPair.new("suite", "all_22_dtypes"),
+    ]
+    let blob: Vec<u8> = serialize(inputs.view_of(), meta.view_of())?
+    let layout: FileLayout = file_layout(inputs.view_of(), meta.view_of())?
+
+    let st: SafeTensors = deserialize(blob.view_of())?
+    assert st.len() == 22u64
+    assert bytes_eq(layout.header.view_of(), blob.view_of()[0u64..st.data_offset()])
+    assert layout.data_len == st.data_len()
+    assert layout.tensors.len() == 22u64
+
+    let ok_keys: Vec<str> = st.offset_keys()?
+    assert ok_keys[0u64] == "t21_u64"
+    assert ok_keys[21u64] == "t00_bool"
+
+    let i: u64 = 0u64
+    while i < 22u64 {
+        let tv: TensorView = st.tensor(inputs[i].name)?
+        assert tv.dtype == inputs[i].dtype
+        assert tv.shape.len() == inputs[i].shape.len()
+        assert bytes_eq(tv.data, inputs[i].data.view_of())
+        assert bytes_eq(tv.data_slice(st.data_section()), inputs[i].data.view_of())
+        i += 1u64
+    }
+
+    assert read_f16_to_f32(st.tensor("t13_f16")?.data, 0u64)?.to_bits() == (1.0f32).to_bits()
+    assert read_bf16_to_f32(st.tensor("t14_bf16")?.data, 1u64)?.to_bits() == (-3.5f32).to_bits()
+    assert read_f32_le(st.tensor("t17_f32")?.data, 0u64)?.to_bits() == (1.0f32).to_bits()
+    assert read_f64_le(st.tensor("t19_f64")?.data, 0u64)?.to_bits() == (1.0f64).to_bits()
+    assert read_i64_le(st.tensor("t20_i64")?.data, 0u64)? == -1i64
+    let c64: (f32, f32) = read_c64_le(st.tensor("t18_c64")?.data, 0u64)?
+    assert c64.0.to_bits() == (1.0f32).to_bits() && c64.1.to_bits() == (2.0f32).to_bits()
+}
+
+test "metadata_json_escapes_unicode_surrogates_and_same_key_as_tensor" {
+    let m: Map<str, str> = Map.new<str, str>()
+    m.insert("quote\"and\\slash", "line1\nline2\ttab\rret")
+    m.insert("utf8_emoji", "café 🚀 日本語")
+    m.insert("a", "meta_label")
+    let t_same: TensorInput = TensorInput.new("a", .U8, [2u64], [11u8, 22u8])?
+    let t_esc: TensorInput = TensorInput.new("layer.\"0\"\\w\t1", .I32, [1u64], [7u8, 0u8, 0u8, 0u8])?
+    let blob: Vec<u8> = serialize_with_metadata_map([move t_same, move t_esc], m)?
+
+    let st: SafeTensors = deserialize(blob.view_of())?
+    assert st.len() == 2u64
+    let mmap: Map<str, str> = st.metadata_map()
+    assert mmap.len() == 3u64
+    match st.metadata_get("quote\"and\\slash") {
+        .Some(v) => assert v == "line1\nline2\ttab\rret",
+        .None => assert false,
+    }
+    match st.metadata_get("utf8_emoji") {
+        .Some(v) => assert v == "café 🚀 日本語",
+        .None => assert false,
+    }
+    match st.metadata_get("a") {
+        .Some(v) => assert v == "meta_label",
+        .None => assert false,
+    }
+    assert bytes_eq(st.tensor("a")?.data, [11u8, 22u8])
+    assert read_i32_le(st.tensor("layer.\"0\"\\w\t1")?.data, 0u64)? == 7i32
+
+    // Hand-crafted \uXXXX + UTF-16 surrogate pair \uD83D\uDE80 (🚀) + escaped field name \u0064type
+    let hdr_sur: str = "{\"__metadata__\":{\"rocket\":\"\\uD83D\\uDE80\\u0021\",\"ctl\":\"\\b\\f\\/\"},\"\\u0077\":{\"\\u0064type\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}"
+    let raw_sur: Vec<u8> = make_raw_safetensors(hdr_sur, [99u8])
+    let st_sur: SafeTensors = deserialize(raw_sur.view_of())?
+    match st_sur.metadata_get("rocket") {
+        .Some(v) => assert v == "🚀!",
+        .None => assert false,
+    }
+    assert st_sur.tensor("w")?.data[0u64] == 99u8
+
+    // "__metadata__": null treated as absent metadata (matches serde Option<Map>)
+    let hdr_null: str = "{\"__metadata__\":null,\"x\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}"
+    let raw_null: Vec<u8> = make_raw_safetensors(hdr_null, [5u8])
+    let st_null: SafeTensors = deserialize(raw_null.view_of())?
+    assert !st_null.has_metadata()
+    assert st_null.metadata_len() == 0u64
+    assert st_null.tensor("x")?.data[0u64] == 5u8
+}
+
+test "scalar_empty_tensors_and_out_of_order_offsets" {
+    let hdr: str = "{\"z_empty_end\":{\"dtype\":\"F32\",\"shape\":[0,4],\"data_offsets\":[8,8]},\"b_second\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[4,8]},\"m_empty_mid\":{\"dtype\":\"BF16\",\"shape\":[2,0,3],\"data_offsets\":[4,4]},\"a_first\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[0,4]},\"e_empty_start\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}"
+    let payload: [u8; 8] = [10u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8]
+    let raw: Vec<u8> = make_raw_safetensors(hdr, payload)
+
+    let st: SafeTensors = deserialize(raw.view_of())?
+    assert st.len() == 5u64
+    assert st.tensor("a_first")?.shape.len() == 0u64
+    assert st.tensor("a_first")?.nelements()? == 1u64
+    assert read_i32_le(st.tensor("a_first")?.data, 0u64)? == 10i32
+    assert read_i32_le(st.tensor("b_second")?.data, 0u64)? == 20i32
+    assert st.tensor("e_empty_start")?.data.len() == 0u64
+    assert st.tensor("m_empty_mid")?.data.len() == 0u64
+    assert st.tensor("z_empty_end")?.data.len() == 0u64
+
+    let summary: ScanSummary = validate_and_scan(raw.view_of())?
+    assert summary.tensor_count == 5u64
+    assert !summary.zero_alloc_fast_path
+
+    let sorted: Vec<str> = st.names_sorted()?
+    assert sorted[0u64] == "a_first"
+    assert sorted[1u64] == "b_second"
+    assert sorted[2u64] == "e_empty_start"
+    assert sorted[3u64] == "m_empty_mid"
+    assert sorted[4u64] == "z_empty_end"
+}
+
+test "whitespace_trailing_and_leading_options" {
+    let trailing: [u8; 14] = [
+        6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        123u8, 125u8, 13u8, 32u8, 9u8, 10u8,
+    ]
+    let st: SafeTensors = deserialize(trailing)?
+    assert st.len() == 0u64
+
+    let leading: [u8; 14] = [
+        6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        9u8, 10u8, 123u8, 125u8, 13u8, 32u8,
+    ]
+    let r_strict: Result<Metadata, SafeTensorError> = try read_metadata(leading)
+    assert r_strict is .Err(.InvalidHeaderStart { byte: 9u8 })
+
+    let st_compat: SafeTensors = deserialize_with_options(leading, ParseOptions.v08_compat())?
+    assert st_compat.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Security Attack Vectors — Every Single Invariant Must Reject Cleanly
+// ---------------------------------------------------------------------------
+
+test "attack_header_too_small_too_large_and_invalid_length" {
+    let r0: Result<ScanSummary, SafeTensorError> = try validate_and_scan([])
+    assert r0 is .Err(.HeaderTooSmall { available: 0u64 })
+
+    let seven: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let r7: Result<ScanSummary, SafeTensorError> = try validate_and_scan(seven)
+    assert r7 is .Err(.HeaderTooSmall { available: 7u64 })
+
+    let too_big: std.bytes.Bytes = std.bytes.Bytes.new()
+    too_big.push_u64_le(MAX_HEADER_SIZE + 1u64)
+    too_big.push_bytes("{}")
+    let r_big: Result<ScanSummary, SafeTensorError> = try validate_and_scan(too_big.view_of())
+    assert r_big is .Err(.HeaderTooLarge { .. })
+
+    let zero_len: [u8; 8] = [0u8; 8]
+    let r_zero: Result<ScanSummary, SafeTensorError> = try validate_and_scan(zero_len)
+    assert r_zero is .Err(.InvalidHeaderLength { header_len: 0u64, .. })
+
+    let trunc_len: [u8; 8] = [60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_trunc: Result<ScanSummary, SafeTensorError> = try validate_and_scan(trunc_len)
+    assert r_trunc is .Err(.InvalidHeaderLength { header_len: 60u64, available: 0u64 })
+}
+
+test "attack_invalid_utf8_header_start_and_json_syntax" {
+    let non_utf8: [u8; 9] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8]
+    let r_utf8: Result<ScanSummary, SafeTensorError> = try validate_and_scan(non_utf8)
+    assert r_utf8 is .Err(.InvalidHeader { .. })
+
+    let arr_hdr: Vec<u8> = make_raw_safetensors("[]", [])
+    let r_start: Result<ScanSummary, SafeTensorError> = try validate_and_scan(arr_hdr.view_of())
+    assert r_start is .Err(.InvalidHeaderStart { byte: 91u8 })
+
+    let trunc_json: Vec<u8> = make_raw_safetensors("{", [])
+    let r_json: Result<ScanSummary, SafeTensorError> = try validate_and_scan(trunc_json.view_of())
+    assert r_json is .Err(.InvalidHeaderDeserialization { .. })
+
+    let trail: Vec<u8> = make_raw_safetensors("{}junk", [])
+    let r_trail: Result<ScanSummary, SafeTensorError> = try validate_and_scan(trail.view_of())
+    assert r_trail is .Err(.InvalidHeaderDeserialization { code: .TrailingData, .. })
+
+    let bad_sur: Vec<u8> = make_raw_safetensors("{\"__metadata__\":{\"k\":\"\\uD800\"}}", [])
+    let r_sur: Result<ScanSummary, SafeTensorError> = try validate_and_scan(bad_sur.view_of())
+    assert r_sur is .Err(.InvalidHeaderDeserialization { code: .InvalidEscape, .. })
+
+    let ctl_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctl_hdr.push_bytes("{\"__metadata__\":{\"k\":\"a")
+    ctl_hdr.push_byte(1u8)
+    ctl_hdr.push_bytes("\"}}")
+    let raw_ctl: Vec<u8> = make_raw_safetensors(ctl_hdr.view_of(), [])
+    let r_ctl: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw_ctl.view_of())
+    assert r_ctl is .Err(.InvalidHeaderDeserialization { code: .InvalidEscape, .. })
+}
+
+test "attack_duplicate_keys_and_non_string_metadata" {
+    let dup1: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]},\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}",
+        [],
+    )
+    let r1: Result<ScanSummary, SafeTensorError> = try validate_and_scan(dup1.view_of())
+    assert r1 is .Err(.InvalidHeaderDeserialization { code: .DuplicateTensorKey, .. })
+
+    // Unicode-escaped duplicate tensor name ("a", "b", "\u0061")
+    let dup2: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]},\"b\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]},\"\\u0061\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}",
+        [],
+    )
+    let r2: Result<ScanSummary, SafeTensorError> = try validate_and_scan(dup2.view_of())
+    assert r2 is .Err(.InvalidHeaderDeserialization { code: .DuplicateTensorKey, .. })
+
+    let dup_m: Vec<u8> = make_raw_safetensors("{\"__metadata__\":{\"format\":\"pt\",\"format\":\"np\"}}", [])
+    let rm1: Result<ScanSummary, SafeTensorError> = try validate_and_scan(dup_m.view_of())
+    assert rm1 is .Err(.InvalidHeaderDeserialization { code: .DuplicateMetadataKey, .. })
+
+    let dup_m2: Vec<u8> = make_raw_safetensors("{\"__metadata__\":{\"a\":\"1\"},\"__metadata__\":{\"b\":\"2\"}}", [])
+    let rm2: Result<ScanSummary, SafeTensorError> = try validate_and_scan(dup_m2.view_of())
+    assert rm2 is .Err(.InvalidHeaderDeserialization { code: .DuplicateMetadataKey, .. })
+
+    let bad_meta: [str; 4] = [
+        "{\"__metadata__\":{\"k\":123}}",
+        "{\"__metadata__\":{\"k\":true}}",
+        "{\"__metadata__\":{\"k\":[\"x\"]}}",
+        "{\"__metadata__\":[1,2]}",
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let raw: Vec<u8> = make_raw_safetensors(bad_meta[i], [])
+        let rm: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw.view_of())
+        assert rm is .Err(.InvalidHeaderDeserialization { code: .NonStringMetadata, .. })
+        i += 1u64
+    }
+}
+
+test "attack_unknown_missing_duplicate_fields_and_bad_numbers" {
+    let cases: [str; 9] = [
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"extra\":0}}",
+        "{\"t\":{\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"data_offsets\":[0,1]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[1]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1,2]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[-1],\"data_offsets\":[0,1]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[01],\"data_offsets\":[0,1]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[18446744073709551616],\"data_offsets\":[0,1]}}",
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let raw: Vec<u8> = make_raw_safetensors(cases[i], [0u8])
+        let r: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw.view_of())
+        assert r is .Err(.InvalidHeaderDeserialization { .. })
+        i += 1u64
+    }
+}
+
+test "attack_offsets_overlap_gap_inverted_nonzero_start_and_extreme" {
+    let zeros24: [u8; 24] = [0u8; 24]
+    let zeros16: [u8; 16] = [0u8; 16]
+
+    let ov: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"I32\",\"shape\":[4],\"data_offsets\":[0,16]},\"b\":{\"dtype\":\"I32\",\"shape\":[4],\"data_offsets\":[8,24]}}",
+        zeros24,
+    )
+    let r_ov: Result<ScanSummary, SafeTensorError> = try validate_and_scan(ov.view_of())
+    assert r_ov is .Err(.InvalidOffset { .. })
+
+    let alias: Vec<u8> = make_raw_safetensors(
+        "{\"w0\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},\"w1\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}",
+        zeros16,
+    )
+    let r_al: Result<ScanSummary, SafeTensorError> = try validate_and_scan(alias.view_of())
+    assert r_al is .Err(.InvalidOffset { .. })
+
+    let gap: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"I32\",\"shape\":[2],\"data_offsets\":[0,8]},\"b\":{\"dtype\":\"I32\",\"shape\":[2],\"data_offsets\":[16,24]}}",
+        zeros24,
+    )
+    let r_gap: Result<ScanSummary, SafeTensorError> = try validate_and_scan(gap.view_of())
+    assert r_gap is .Err(.InvalidOffset { .. })
+
+    let nz: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"I32\",\"shape\":[4],\"data_offsets\":[4,20]}}",
+        zeros24,
+    )
+    let r_nz: Result<ScanSummary, SafeTensorError> = try validate_and_scan(nz.view_of())
+    assert r_nz is .Err(.InvalidOffset { .. })
+
+    let inv: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"I32\",\"shape\":[2],\"data_offsets\":[16,8]}}",
+        zeros16,
+    )
+    let r_inv: Result<ScanSummary, SafeTensorError> = try validate_and_scan(inv.view_of())
+    assert r_inv is .Err(.InvalidOffset { .. })
+
+    let ext: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[18446744073709551615,18446744073709551615]}}",
+        [],
+    )
+    let r_ext: Result<Metadata, SafeTensorError> = try read_metadata(ext.view_of())
+    assert r_ext is .Err(.InvalidOffset { .. })
+}
+
+test "attack_size_mismatch_incomplete_buffer_polyglot_overflow_and_misaligned" {
+    let bad_info: Vec<u8> = make_raw_safetensors(
+        "{\"test\":{\"dtype\":\"I32\",\"shape\":[2,2],\"data_offsets\":[0,4]}}",
+        [],
+    )
+    let r_info: Result<ScanSummary, SafeTensorError> = try validate_and_scan(bad_info.view_of())
+    assert r_info is .Err(.TensorInvalidInfo { expected_bytes: 16u64, actual_bytes: 4u64, .. })
+
+    let poly_payload: [u8; 20] = [0u8; 20]
+    let poly: Vec<u8> = make_raw_safetensors(
+        "{\"test\":{\"dtype\":\"I32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}",
+        poly_payload,
+    )
+    let r_poly: Result<ScanSummary, SafeTensorError> = try validate_and_scan(poly.view_of())
+    assert r_poly is .Err(.MetadataIncompleteBuffer { expected_data_len: 16u64, actual_data_len: 20u64 })
+
+    let short_payload: [u8; 14] = [0u8; 14]
+    let trunc: Vec<u8> = make_raw_safetensors(
+        "{\"test\":{\"dtype\":\"I32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}",
+        short_payload,
+    )
+    let r_trunc: Result<ScanSummary, SafeTensorError> = try validate_and_scan(trunc.view_of())
+    assert r_trunc is .Err(.MetadataIncompleteBuffer { expected_data_len: 16u64, actual_data_len: 14u64 })
+
+    let ovf_cases: [str; 3] = [
+        "{\"test\":{\"dtype\":\"I32\",\"shape\":[2,18446744073709551614],\"data_offsets\":[0,16]}}",
+        "{\"test\":{\"dtype\":\"I32\",\"shape\":[2,9223372036854775807],\"data_offsets\":[0,16]}}",
+        "{\"test\":{\"dtype\":\"F32\",\"shape\":[0,4294967296,4294967296],\"data_offsets\":[0,0]}}",
+    ]
+    let zeros16: [u8; 16] = [0u8; 16]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let pbytes: [u8] = if k == 2u64 { [] } else { zeros16 }
+        let raw_ovf: Vec<u8> = make_raw_safetensors(ovf_cases[k], pbytes)
+        let r_ovf: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw_ovf.view_of())
+        assert r_ovf is .Err(.ValidationOverflow { .. })
+        k += 1u64
+    }
+
+    let mis1: Vec<u8> = make_raw_safetensors(
+        "{\"test\":{\"dtype\":\"F4\",\"shape\":[1,3],\"data_offsets\":[0,2]}}",
+        [0u8, 0u8],
+    )
+    let r_mis: Result<ScanSummary, SafeTensorError> = try validate_and_scan(mis1.view_of())
+    assert r_mis is .Err(.MisalignedSlice { .. })
+}
+
+test "writer_rejects_invalid_inputs_and_duplicate_names_across_dtypes" {
+    let t_res: TensorInput = TensorInput.new("__metadata__", .U8, [1u64], [0u8])?
+    let r_res: Result<Vec<u8>, SafeTensorError> = try serialize([move t_res], [])
+    assert r_res is .Err(.InvalidHeaderDeserialization { code: .ReservedTensorName, .. })
+
+    let t_d1: TensorInput = TensorInput.new("dup.weight", .F32, [1u64], [0u8, 0u8, 0u8, 0u8])?
+    let t_d2: TensorInput = TensorInput.new("dup.weight", .U8, [1u64], [0u8])?
+    let r_dup: Result<Vec<u8>, SafeTensorError> = try serialize([move t_d1, move t_d2], [])
+    assert r_dup is .Err(.InvalidHeaderDeserialization { code: .DuplicateTensorKey, .. })
+
+    let r_mdup: Result<Vec<u8>, SafeTensorError> = try serialize([], [MetadataPair.new("k", "1"), MetadataPair.new("k", "2")])
+    assert r_mdup is .Err(.InvalidHeaderDeserialization { code: .DuplicateMetadataKey, .. })
+
+    let r_iv: Result<TensorInput, SafeTensorError> = try TensorInput.new("bad", .F4, [1u64, 2u64], [0u8, 1u8])
+    assert r_iv is .Err(.InvalidTensorView { dtype: .F4, expected_bytes: 1u64, actual_bytes: 2u64 })
+}
+
+test "large_llm_shard_150_tensors_rehash_lookup_and_from_metadata" {
+    let inputs: Vec<TensorInput> = Vec.with_capacity<TensorInput>(150u64)
+    let i: u64 = 0u64
+    while i < 150u64 {
+        let nm: std.bytes.Bytes = std.bytes.Bytes.new()
+        nm.push_bytes("model.layers.")
+        if i < 10u64 {
+            nm.push_bytes("00")
+        } else if i < 100u64 {
+            nm.push_byte(48u8)
+        }
+        nm.push_u64(i)
+        nm.push_bytes(".weight")
+        let name_str: str = nm.into_str()?
+        let d: Vec<u8> = [(i & 0xFFu64).to_u8(), ((i * 7u64) & 0xFFu64).to_u8(), 0u8, 0x3Fu8]
+        inputs.push(TensorInput.new(name_str, .F32, [1u64], move d)?)
+        i += 1u64
+    }
+
+    let meta_pairs: Vec<MetadataPair> = [
+        MetadataPair.new("architecture", "llama"),
+        MetadataPair.new("format", "pt"),
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    serialize_into(mut out, inputs.view_of(), meta_pairs.view_of())?
+
+    let raw: [u8] = out.view_of()
+    let md: Metadata = read_metadata(raw)?
+    assert md.len() == 150u64
+    assert md.info("model.layers.075.weight").is_some()
+    assert md.info("model.layers.999.weight").is_none()
+
+    let st: SafeTensors = SafeTensors.from_metadata(move md, raw)?
+    assert st.len() == 150u64
+    assert !st.contains("nonexistent")
+
+    let sidx: Vec<u64> = st.sorted_name_indices()
+    assert sidx.len() == 150u64
+    let j: u64 = 0u64
+    while j < 150u64 {
+        let idx: u64 = sidx[j]
+        let tv_at: TensorView = st.tensor_at(idx)?
+        let tv_by_name: TensorView = st.tensor_bytes(tv_at.name)?
+        assert tv_by_name.dtype == .F32
+        assert tv_by_name.data.len() == 4u64
+        assert tv_by_name.data[0u64] == (j & 0xFFu64).to_u8()
+        assert tv_by_name.data[1u64] == ((j * 7u64) & 0xFFu64).to_u8()
+        j += 1u64
+    }
+}
+
+test "header_tensor_iter_metadata_at_end_and_only_metadata" {
+    let raw1: Vec<u8> = make_raw_safetensors(
+        "{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},\"__metadata__\":{\"format\":\"pt\"}}",
+        [7u8, 8u8],
+    )
+    let it1: HeaderTensorIter = HeaderTensorIter.new(raw1.view_of())?
+    match it1.next()? {
+        .Some(t) => {
+            assert bytes_eq(t.name_raw, "a")
+            assert bytes_eq(t.data, [7u8, 8u8])
+        },
+        .None => assert false,
+    }
+    assert it1.next()?.is_none()
+    assert it1.is_contiguous_and_complete()
+    assert it1.metadata_count() == 1u64
+
+    let raw2: Vec<u8> = make_raw_safetensors("{\"__metadata__\":{\"a\":\"1\",\"b\":\"2\"}}", [])
+    let it2: HeaderTensorIter = HeaderTensorIter.new(raw2.view_of())?
+    assert it2.next()?.is_none()
+    assert it2.is_contiguous_and_complete()
+    assert it2.tensor_count() == 0u64
+    assert it2.metadata_count() == 2u64
+}
+
+test "high_rank_17d_tensor_fallback_and_full_deserialize" {
+    let hdr: str = "{\"hi\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]}}"
+    let raw: Vec<u8> = make_raw_safetensors(hdr, [0u8, 0u8, 128u8, 63u8])
+
+    let it: HeaderTensorIter = HeaderTensorIter.new(raw.view_of())?
+    let r_rank: Result<Option<ScannedTensor>, SafeTensorError> = try it.next()
+    assert r_rank is .Err(.ShapeRankExceeded { rank: 17u64, max_rank: 16u64 })
+
+    let sum: ScanSummary = validate_and_scan(raw.view_of())?
+    assert sum.tensor_count == 1u64
+    assert !sum.zero_alloc_fast_path
+
+    let st: SafeTensors = deserialize(raw.view_of())?
+    assert st.tensor("hi")?.shape.len() == 17u64
+    assert read_f32_le(st.tensor("hi")?.data, 0u64)?.to_bits() == (1.0f32).to_bits()
+}
+
+test "attack_trailing_commas_in_objects_and_arrays" {
+    let cases: [str; 5] = [
+        "{,}",
+        "{\"__metadata__\":{},}",
+        "{\"__metadata__\":{\"a\":\"1\",}}",
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[1,],\"data_offsets\":[0,1]}}",
+        "{\"t\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],}}",
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let raw: Vec<u8> = make_raw_safetensors(cases[i], [0u8])
+        let r: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw.view_of())
+        assert r is .Err(.InvalidHeaderDeserialization { .. })
+        i += 1u64
+    }
+}
+
+test "attack_invalid_json_escapes_and_surrogates" {
+    let cases: [str; 5] = [
+        "{\"__metadata__\":{\"k\":\"\\q\"}}",
+        "{\"__metadata__\":{\"k\":\"\\u123G\"}}",
+        "{\"__metadata__\":{\"k\":\"\\uDC00\"}}",
+        "{\"__metadata__\":{\"k\":\"\\uD800\\u0041\"}}",
+        "{\"__metadata__\":{\"k\":\"\\u12\"}}",
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let raw: Vec<u8> = make_raw_safetensors(cases[i], [])
+        let r: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw.view_of())
+        assert r is .Err(.InvalidHeaderDeserialization { code: .InvalidEscape, .. })
+        i += 1u64
+    }
+}
+
+test "attack_empty_header_with_trailing_payload_bytes" {
+    let raw: Vec<u8> = make_raw_safetensors("{}", [0xABu8])
+    let r: Result<ScanSummary, SafeTensorError> = try validate_and_scan(raw.view_of())
+    assert r is .Err(.MetadataIncompleteBuffer { expected_data_len: 0u64, actual_data_len: 1u64 })
+}
+
+test "large_metadata_key_count_set_promotion_and_duplicate_rejection" {
+    let hdr_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr_ok.push_bytes("{\"__metadata__\":{")
+    let i: u64 = 0u64
+    while i < 24u64 {
+        if i > 0u64 {
+            hdr_ok.push_byte(44u8)
+        }
+        hdr_ok.push_bytes("\"k")
+        hdr_ok.push_u64(i)
+        hdr_ok.push_bytes("\":\"v")
+        hdr_ok.push_u64(i)
+        hdr_ok.push_byte(34u8)
+        i += 1u64
+    }
+    hdr_ok.push_bytes("}}")
+    let raw_ok: Vec<u8> = make_raw_safetensors(hdr_ok.view_of(), [])
+    let st: SafeTensors = deserialize(raw_ok.view_of())?
+    assert st.metadata_len() == 24u64
+    match st.metadata_get("k23") {
+        .Some(v) => assert v == "v23",
+        .None => assert false,
+    }
+
+    let hdr_dup: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr_dup.push_bytes(hdr_ok.view_of()[0u64..hdr_ok.len() - 2u64])
+    hdr_dup.push_bytes(",\"k0\":\"dup\"}}")
+    let raw_dup: Vec<u8> = make_raw_safetensors(hdr_dup.view_of(), [])
+    let r_dup: Result<Metadata, SafeTensorError> = try read_metadata(raw_dup.view_of())
+    assert r_dup is .Err(.InvalidHeaderDeserialization { code: .DuplicateMetadataKey, .. })
+}
+
+test "tensor_lookup_not_found_and_from_metadata_mismatch" {
+    let raw: Vec<u8> = serialize([TensorInput.new("only", .U8, [2u64], [1u8, 2u8])?], [])?
+    let st: SafeTensors = deserialize(raw.view_of())?
+    let r_nm: Result<TensorView, SafeTensorError> = try st.tensor("missing")
+    assert r_nm is .Err(.TensorNotFound)
+
+    let r_ix: Result<TensorView, SafeTensorError> = try st.tensor_at(1u64)
+    assert r_ix is .Err(.TensorNotFound)
+
+    let md: Metadata = read_metadata(raw.view_of())?
+    let short_buf: [u8] = raw.view_of()[0u64..raw.len() - 1u64]
+    let r_bind: Result<SafeTensors, SafeTensorError> = try SafeTensors.from_metadata(move md, short_buf)
+    assert r_bind is .Err(.MetadataIncompleteBuffer { expected_data_len: 2u64, actual_data_len: 1u64 })
+}
+
+test "serialize_into_appends_cleanly_after_prefix" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_be(0x1234_5678u32)
+    let t: TensorInput = TensorInput.new("w", .I32, [2u64], [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8])?
+    serialize_into(mut out, [move t], [MetadataPair.new("format", "pt")])?
+    assert std.bytes.load_u32_be(out.view_of(), 0u64) == 0x1234_5678u32
+    let st: SafeTensors = deserialize(out.view_of()[4u64..out.len()])?
+    assert st.len() == 1u64
+    assert read_i32_le(st.tensor("w")?.data, 1u64)? == 2i32
+}
+
+test "attack_subbyte_f6_misaligned_and_valid_aligned" {
+    let ok_f6: Vec<u8> = make_raw_safetensors(
+        "{\"t\":{\"dtype\":\"F6_E2M3\",\"shape\":[4],\"data_offsets\":[0,3]}}",
+        [1u8, 2u8, 3u8],
+    )
+    let st: SafeTensors = deserialize(ok_f6.view_of())?
+    assert st.tensor("t")?.dtype == .F6E2M3
+    assert st.tensor("t")?.data.len() == 3u64
+
+    let bad_f6: Vec<u8> = make_raw_safetensors(
+        "{\"t\":{\"dtype\":\"F6_E3M2\",\"shape\":[3],\"data_offsets\":[0,3]}}",
+        [1u8, 2u8, 3u8],
+    )
+    let r_mis: Result<ScanSummary, SafeTensorError> = try validate_and_scan(bad_f6.view_of())
+    assert r_mis is .Err(.MisalignedSlice { bits: 18u64, .. })
+}
+
+test "metadata_names_and_data_slice_at_helpers" {
+    let raw: Vec<u8> = serialize(
+        [
+            TensorInput.new("z_u8", .U8, [2u64], [0xAAu8, 0xBBu8])?,
+            TensorInput.new("a_f64", .F64, [1u64], [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xF0u8, 0x3Fu8])?,
+        ],
+        [],
+    )?
+    let md: Metadata = read_metadata(raw.view_of())?
+    let names_raw: Vec<str> = md.names()?
+    assert names_raw[0u64] == "a_f64"
+    assert names_raw[1u64] == "z_u8"
+
+    let rec0: TensorRecord = md.tensor_record(0u64)?
+    assert rec0.data_len() == 8u64
+    let off0: (u64, u64) = rec0.data_offsets()
+    assert off0.0 == 0u64 && off0.1 == 8u64
+    let sl0: [u8] = rec0.data_slice(raw.view_of())
+    assert read_f64_le(sl0, 0u64)?.to_bits() == (1.0f64).to_bits()
+    let sl1: [u8] = md.data_slice_at(1u64, raw.view_of())?
+    assert bytes_eq(sl1, [0xAAu8, 0xBBu8])
+}
